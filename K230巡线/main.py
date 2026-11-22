@@ -70,16 +70,23 @@ MIDPOINT = IMG_W // 2    # 160
 # 规则线宽 18 mm，拍一张图量它在画面里占多少像素，再回来改下面两个判据。
 
 # --- 黑线灰度阈值（灰度图 find_blobs 用两元组 (lo, hi)）---
-# 源码视频作者的值：[0,80] 起步，多目标就把上限每次 -5，减到 20 为止。
-# 这两个数是「自适应收束」的两端，改一个没用：
-#   THRESH_HI  = 起始上限。越小，一开始就只认更黑的像素。
-#   THRESH_MIN = 能降到的下限。越小，多目标时允许收得越狠。
+# 这是「自适应收敛」的四个数，必须配套看：
+#   THRESH_HI      = 起始上限，同时也是回弹的最高点。越小，一开始就只认更黑的像素。
+#   THRESH_MIN     = 能降到的最低点。越小，有干扰时容忍收得越狠。
+#   THRESH_STEP    = 有干扰时，每帧最多收紧多少（往下走）
+#   THRESH_RECOVER = 干净时，每帧最多放开多少（往上回），故意比 STEP 小
+# 关键：THRESH_HI 现在是「每段自己状态的起点」，不再是每帧重新刷新的常量。
 # 地板反光/接缝被当成线时，两端一起收；只降 THRESH_HI 会照样降到下限、照样选中地板。
 # ⚠️ 这是别人场地的值，最终要用 CanMV IDE「工具 → 机器视觉 → 阈值编辑器」实量。
 THRESH_LO = 0
 THRESH_HI = 78
 THRESH_MIN = 15
 THRESH_STEP = 5
+# 自适应阈值现在按「帧间」收敛：每段记住自己上一帧收到哪儿，本帧只扫一次。
+# 多目标 → 下帧收紧一格；干净 → 下帧放开 THRESH_RECOVER 格。
+# 收紧快、放开慢是故意的：收慢了会把反光当线，放快了会刚好在反光区把阈值又放回去。
+# 原来的写法是同一个 ROI 在帧内反复重扫（最多 13 轮 × 6 段），地板一脏帧率就断崖式掉。
+THRESH_RECOVER = 3
 PIXELS_THRESHOLD = 50
 X_STRIDE = 5
 Y_STRIDE = 5
@@ -96,7 +103,10 @@ NO_LINE = -500               # 该段没找到线时的填充值
 # --- PID / 速度：蓝本 视频中巡黑线程序.py 第 70~71 行，本版为宽车架过弯调整 ---
 CMD_MAX = 100                  # 三个数的量程上限，对应 STM32 的 APP_CMD_MAX
                                # 必须与 FORWARD 分开：降前进时不能把转头上限一起砍掉
-PID_X = (1.1, 0.8, 0.01, 40)   # p, i, d, imax —— 平移环
+PID_X = (1.1, 0.8, 0.01, 25)   # p, i, d, imax —— 平移环。
+                               # imax 原来 40，但 mx 最后被 MX_MAX=25 截断：积分能记 40 的账、
+                               # 实际只花得出去 25，多记的 15 要等反向时慢慢泄 = 弯道出口回正慢半拍。
+                               # imax 必须 <= 最终输出上限，账和钱才对得上
 PID_T = (1.3, 0.2, 0.015, 25)  # P 2.5→1.3：WHEEL_MAX 300→150 让同样的 mt 产生两倍轮速差，
                                # 等效增益自动翻倍；不减 P 提速后必然左右冲。误差 >77 仍打满，对正不慢
 FORWARD = 80                   # 直道基础前进量。70 时慢轮上限只剩 45，内侧轮被压到 25（死区里，不转）；
@@ -191,10 +201,11 @@ FRAME_FMT = "M{:d},{:d},{:d}\n"
 
 # --- 调试 ---
 DEBUG_DISPLAY = False   # True：画面送 IDE 帧缓冲区（VIRT），无需实体屏幕
-DEBUG_PRINT = True      # 每 PRINT_EVERY 帧打印一次状态
-DEBUG_WIDTH = True      # True：额外打印每段色块框宽，用来重标 WIDE_LO~HI、看交点宽块
+DEBUG_PRINT = False     # 每 PRINT_EVERY 帧打印一次状态。跑车时必须 False：print 在这块板上
+                        # 不是免费的，每帧构造一次含列表的字符串会直接吃掉帧率。调参时临时打开
+DEBUG_WIDTH = False     # True：额外打印每段色块框宽，用来重标 WIDE_LO~HI、看交点宽块
                         # 交点判据已改成「本帧中位宽」相对值，不再依赖 CROSS_W 实测
-                        # ⚠️ 量完自己镜头的线宽后改回 False，省串口刷屏
+                        # 要量线宽时才开，量完立刻关（这条每帧要格式化 6 个完整列表，最贵）
 PRINT_EVERY = 10
 FPS_EVERY = 30
 
@@ -261,28 +272,25 @@ class PID:
 # 三、视觉：分段找线 + 算偏差
 # ============================================================
 def find_blobs_in_segment(img, roi, thr_hi):
-    """照搬源码的「自动收束阈值」：出现多个结果就把上限每次减 5，
-    直到唯一解、或降到 THRESH_MIN 仍多目标就跳出（后面取面积最大）。
-    返回 (blobs, 本段实际用的阈值上限)。"""
-    while True:
-        blobs = img.find_blobs(
-            [(THRESH_LO, thr_hi)],
-            roi=roi,
-            x_stride=X_STRIDE,
-            y_stride=Y_STRIDE,
-            pixels_threshold=PIXELS_THRESHOLD,
-        )
-        if blobs:
-            if len(blobs) > 1:
-                if thr_hi > THRESH_MIN:
-                    thr_hi -= THRESH_STEP
-                    continue
-                else:
-                    break
-            else:
-                break
-        else:
-            break
+    """本段只扫一次，返回 (blobs, 本帧实际用的阈值上限)。
+
+    ⚠️ 这里相对原源码改了关键一点：不再于帧内反复重试。
+    原写法多目标时会在同一个 ROI 里把上限每次 -5 重扫，从 THRESH_HI 一路试到
+    THRESH_MIN，最多 13 轮；主循环 6 段叠加 = 最坏 78 次 find_blobs。
+    而且这不是「最坏情况」而是脏地板上的常态——多目标一出现就必然跑满全程。
+    于是形成一条恶性链：场地越脏 → 多目标越多 → 重扫越久 → 帧率越低 →
+    延迟越大 → 越容易摆。这就是「一放到脏地板就抖」的根因，不是 PID 的事。
+
+    现在：一帧一扫。多目标交给后面「跟上帧位置 ± TRACK_JUMP + 宽度评分」
+    去挑（那套本来就比「收紧阈值躲噪声」更准），阈值改由主循环按帧下调。
+    """
+    blobs = img.find_blobs(
+        [(THRESH_LO, thr_hi)],
+        roi=roi,
+        x_stride=X_STRIDE,
+        y_stride=Y_STRIDE,
+        pixels_threshold=PIXELS_THRESHOLD,
+    )
     return blobs, thr_hi
 
 
@@ -386,8 +394,15 @@ def main():
             all_blobs = []
             for n in range(SEG_N):
                 roi = (WIN_X, WIN_Y + n * SEG_H, WIN_W, SEG_H)
-                blobs, used_thr = find_blobs_in_segment(img, roi, THRESH_HI)
-                seg_thr[n] = used_thr
+                # 阈值走「帧间收敛」：入参是本段上一帧收到了哪儿，而不是每帧从 THRESH_HI 重来。
+                # 以前 seg_thr[n] 只写不读（这里传的是常量），等于每帧都把收敛代价重付一遍。
+                blobs, used_thr = find_blobs_in_segment(img, roi, seg_thr[n])
+                if len(blobs) > 1 and used_thr > THRESH_MIN:
+                    seg_thr[n] = max(THRESH_MIN, used_thr - THRESH_STEP)    # 有干扰：下帧收紧
+                else:
+                    seg_thr[n] = min(THRESH_HI, used_thr + THRESH_RECOVER)  # 干净：慢慢放开
+                    # 回弹这半边不能省：只收紧不放开，阈值会一路降到 THRESH_MIN 锁死，
+                    # 等车开到暗处或远处线变浅时就再也找不回来了
                 # 官方 wiki：blob[0:4]=[x,y,w,h]，blob[4]=pixels，blob[5]=cx
                 # 存成 (中心x, 框宽, 面积, 框)，后面挑块只看这些
                 all_blobs.append([(b[5], b[2], b[4], b[0:4]) for b in blobs])

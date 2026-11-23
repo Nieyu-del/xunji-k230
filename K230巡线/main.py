@@ -542,20 +542,15 @@ def main():
                 # 这里刻意**不抬 fwd 去保转向**：老做法会在弯道里自己加速，
                 # 正是「整体太快、一边猛转一边停」的来源。宁可弯道少转一点，靠减速把弯走完。
                 # 独立于 USE_DEAD_RAMP：即使关掉死区和斜坡，也不能让某一列被扣停。
+                # 超预算就等比缩放。不用「mt 优先、mx 归零」的截断：那会让 mx 在偏差大时
+                # 被硬清零，而 PID_X 的积分仍在累积，偏差一回落就整股爆出 → 车左右横冲。
                 steer_mag = abs(mx) + abs(mt)
-                budget = min(steer_mag,
-                             max(0.0, fwd_cmd - WHEEL_MIN),
+                budget = min(max(0.0, fwd_cmd - WHEEL_MIN),
                              max(0.0, WHEEL_MAX - fwd_cmd))
-                if steer_mag > budget:
-                    if abs(mt) >= budget:
-                        mt = budget if mt > 0 else -budget
-                        mx = 0.0
-                    else:
-                        room = budget - abs(mt)
-                        if mx > room:
-                            mx = room
-                        elif mx < -room:
-                            mx = -room
+                if steer_mag > budget > 0.0:
+                    k = budget / steer_mag
+                    mx *= k
+                    mt *= k
                 # last_mt 取预算后的最终值，保证丢线方向 = 实际发帧方向
                 last_mx, last_out_t, last_mt = mx, mt, mt
                 uart.write(FRAME_FMT.format(

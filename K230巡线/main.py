@@ -136,6 +136,15 @@ USE_HEADING_TURN = False       # 转头误差源：True=远段-近段（倾角�
                                # 「车头歪」与「车平移」分不开：横移 2cm 与车头歪 10° 的 et 几乎相等
                                # （5.89 vs 5.67）。结果位置被 mx 拉回中线、车头偏角留着 → 斜着走；
                                # 弯道还容易转不停。真要解决得测姿态（轮速里程计），不是改这个开关。
+# --- 弯道增益调度（⑰）---
+# 直道要软、弯道要硬，同一组 P 做不到：⑬ 的 0.9 直道不摆但弯道太肉，⑫ 的 2.4 弯道有劲但直道
+# 一左一右。判据用「6 段偏差的极差」——它对整体平移严格免疫，只反映曲率：
+#   直道平移 100px：6 段同值 -> curv = 0
+#   弯道：近段 +10 远段 +40（同号、近小远大）-> curv = 30
+# 所以直道缩到 CURV_MIN，弯道放大到 1.0，中间线性过渡（不用 if/else 硬切，交界处会跳一下）。
+USE_CURV_GAIN = True           # False = 关掉调度，回到单一增益（对照用）
+CURV_REF = 40                  # 极差到这个值（px）认为在弯道，增益给满
+CURV_MIN = 0.4                 # 直道的增益系数：0.4 × 2.4 = 0.96，接近 ⑬ 实测不摆的 0.9
 
 # --- 直道蛇形 / 过弯突然斜冲 ---
 # 死区与双斜坡：默认随 USE_DEAD_RAMP=False 停用，数值只在与原版做对照时才有意义
@@ -189,11 +198,10 @@ CAM_LOCK   = True              # 锁定曝光/增益。跑车途中自动曝光�
 #  整体太快                          → FORWARD 调小(80→70)；只想减速就只动它，别同时降 WHEEL_MIN
 #  慢侧轮子看着不转（两侧从不同时动）→ WHEEL_MIN 加大(35→45)，代价是转向额度变少
 #  小弯转不动、贴外侧走              → FWD_MIN 加大(68→75)：它和转向额度是同一个预算
-#  直道还是左右摆 / 每秒拐一下       → 确认 USE_HEADING_TURN=False（True 会让车歪头）；
-#                                      再确认 USE_DEAD_RAMP 没被开回 True；
-#                                      仍摆再把 PID_X/PID_T 的 P 一起乘 0.7（满舵偏差放大 1.4 倍）
+#  直道一左一右 / 每秒拐一下         → 先确认 USE_CURV_GAIN=True、USE_HEADING_TURN=False；
+#                                      仍摆就把 CURV_MIN 调小(0.4→0.3)，别先动 P（P 一动弯道也软）
 #  直道走不直但摆得很慢（几十秒一次）→ 是积分在慢慢攒：imax 调小(25→15)，不要只降 P
-#  直道好了但弯道转不过去            → 抬 FWD_MIN(68→75) 给它更多额度，别把 P 加回去
+#  弯道转不动、贴外侧走              → CURV_REF 调小(40→30) 让增益更早拉满；还不够再抬 FWD_MIN(68→75)
 #                                      老是「远段丢线就转不动」说明视野太短：抬俯角/抬装高，别加 P
 #  丢线后绕圈不停                    → LOST_MAX_DEG 调小(180→120)
 #  丢线一直往反方向找线              → LOST_TURN = -60
@@ -557,6 +565,14 @@ def main():
                         pid_turn.reset_I()
                     mt = max(last_out_t - RAMP_T, min(last_out_t + RAMP_T, mt))
                     mx = max(last_mx - RAMP_CMD, min(last_mx + RAMP_CMD, mx))
+                # ⑰ 弯道增益调度：直道按 CURV_MIN 缩、弯道放大到 1.0，中间线性过渡。
+                # valid < 3 时不启用——远段丢失多是急弯，那时极差会被低估，必须保持全增益。
+                if USE_CURV_GAIN and valid >= 3:
+                    vals = [v for v in line_point if v > NO_LINE]
+                    curv = max(vals) - min(vals)
+                    mc = CURV_MIN + (1.0 - CURV_MIN) * min(1.0, curv / CURV_REF)
+                    mx *= mc
+                    mt *= mc
                 # 以下三项独立于开关，始终生效
                 mx = max(-MX_MAX, min(MX_MAX, mx))
                 fwd_cmd = max(FWD_MIN, FORWARD - FWD_K * abs(far_err))

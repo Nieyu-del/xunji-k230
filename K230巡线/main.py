@@ -152,7 +152,14 @@ USE_HEADING_TURN = False       # 转头误差源：True=远段-近段（倾角�
 #    缩错那个等于让反相通道继续牵头）。
 USE_CURV_GAIN = True           # False = 关掉调度，回到单一增益（对照用）
 CURV_REF = 40                  # 差值到这个值（px）认为在弯道，mt 给满
-CURV_MIN = 0.3                 # 直道时 mt 的系数（㉑ 0.4→0.3）；mx 不受它影响。实车 e=43 时 mt=22.4 是慢轮被压到底的主因，降它直接减转头冲击
+CURV_MIN = 0.0                 # 直道时 mt 的系数（㉒ 0.3→0.0）；mx 不受它影响。
+                               # 实车实测：直道上 curv 只有 0.8 / 2.2 / 1.8 / 1.7 / 2.4，
+                               # 哪怕整体偏了 45px 也只有 2.2 —— 说明「平移不产生倾角差」，
+                               # 这个判据在直道上是干净的。留着 0.3 的底，等于直道上
+                               # 仍拿 30% 幅度的转头去修一个纯平移偏差：线一偏→转头→
+                               # 车头歪→线在画面里反向偏→反向转头，这就是「一会左一会右」。
+                               # 归零后直道只剩 mx 平移（相位 0，不会自激）；curv 一大
+                               # （缓弯 22、中等弯 76）mt 立刻按比例恢复，弯道不受影响
 
 # --- 直道蛇形 / 过弯突然斜冲 ---
 # 死区与双斜坡：默认随 USE_DEAD_RAMP=False 停用，数值只在与原版做对照时才有意义
@@ -196,6 +203,10 @@ CROSS_DROP_WIDE = True         # False = 只挑窄块、不丢段，更保守
 TRACK_JUMP = 45                # 「跟着上一帧走」的位置窗（px）。多块时只考虑离上一帧该段
                                # 位置 ±TRACK_JUMP 内的候选；真线一帧不会横移这么多，
                                # 而地板反光/阴影/杂物产生的位置是随便跳的
+SEG_GAP_MAX = 45               # 相邻两段（各 10px 高）之间允许的最大中心跳变（px）。
+                               # 同一根线不可能在一行之内横跳 45px；超了就是误选块。
+                               # ㉒ 新增：在算偏差之前先剔，别让最下面那一行的脏块直接决定 move_x
+SEG_DROP_MAX = 2               # 一帧最多剔几段。剔多了说明视野本身乱了，宁可留着也别把线剔空
 CAM_LOCK   = True              # 锁定曝光/增益。跑车途中自动曝光一变，黑线灰度就漂，
                                # 阈值跟着失准、地板反光冒出来——这是「干扰多」最隐蔽的一层
 
@@ -211,8 +222,13 @@ CAM_LOCK   = True              # 锁定曝光/增益。跑车途中自动曝光�
 #                                      不动转向额度。降 FORWARD 会连带砍额度（92→57、80→45、70→35）
 #  慢侧轮子看着不转（两侧从不同时动）→ WHEEL_MIN 加大(35→45)，代价是转向额度变少
 #  小弯转不动、贴外侧走              → FWD_MIN 加大(68→75)：它和转向额度是同一个预算
-#  直道一左一右 / 每秒拐一下         → 先确认 USE_CURV_GAIN=True、USE_HEADING_TURN=False；
-#                                      仍摆就把 CURV_MIN 调小(0.4→0.3)，别先动 P（P 一动弯道也软）
+#  直道一左一右 / 每秒拐一下         → 先看打印里的 rj：非空就是有误选块（㉒ 已自动剔，
+#                                      但若每帧都在剔，说明那一段位置有固定干扰，去看看地板）；
+#                                      rj=[] 还摆，就确认 USE_CURV_GAIN=True、CURV_MIN=0，
+#                                      别先动 P（P 一动弯道也软）
+#  打印里 rj 一直非空、move_x 跟着跳   → SEG_GAP_MAX 调小(45→35) 更狠地剔；还是跳就查那片地板
+#  直角弯开始漏判（该转不转）          → SEG_GAP_MAX 调大(45→60)：直角处相邻段本来就会大跳，
+#                                      剔得太猛会把最近段剔掉、move_x 退到远段、|move_x| 不够 55
 #  直道走不直但摆得很慢（几十秒一次）→ 是积分在慢慢攒：imax 调小(25→15)，不要只降 P
 #  弯道转不动、贴外侧走              → CURV_REF 调小(40→30) 让增益更早拉满；还不够再抬 FWD_MIN(68→75)
 #                                      老是「远段丢线就转不动」说明视野太短：抬俯角/抬装高，别加 P
@@ -350,6 +366,55 @@ def calc_error(line_point):
         else:
             line_none += 1
     return move_x, move_turn, line_none
+
+
+def reject_outlier_segments(line_point):
+    """㉒ 剔除「段间跳变不合理」的误选块，返回 (处理后的列表, 被剔的段号)。
+
+    依据：同一根线在相邻 10px 高的行里，中心不可能跳 SEG_GAP_MAX 以上。
+    一个真误选块会让前后**两处**跳变同时超限，所以「被两处超限跳变共同指向的
+    那一段」就是它。只有单侧超限、且位于首/末段时，才认定是端点自己坏了
+    （端点本来就只有一个邻段，没法用两侧投票）。
+
+    为什么必须在算偏差之前做：move_x 取的是「最近的有效段」，也就是画面最下面
+    那一行。那一行只要有一个脏块，move_x 就直接等于它，P 项立刻满舵。
+    实车 pts=[-3,20,22,22,10,-135] 打出 mx=-25.0，而线的主流在 +22 —— 车往反方向
+    猛打，下一帧线就翻到 -21，这就是「一会左一会右」。
+    逐次只剔最差的一段、剔完重新统计，避免一个脏块把邻段也带下水。
+    """
+    v = list(line_point)
+    dropped = []
+    while len(dropped) < SEG_DROP_MAX:
+        ok = [n for n in range(SEG_N) if v[n] > NO_LINE]
+        if len(ok) < 3:
+            break                      # 只剩两段，凑不出「两侧投票」，不判
+        cnt = [0] * SEG_N              # 该段牵涉几处超限跳变
+        mgap = [0.0] * SEG_N           # 其中最大的一处跳多少
+        for i in range(len(ok) - 1):
+            a, b = ok[i], ok[i + 1]    # 相邻的两个有效段（中间可能夹着丢段）
+            g = abs(v[b] - v[a])
+            if g > SEG_GAP_MAX:
+                cnt[a] += 1
+                cnt[b] += 1
+                if g > mgap[a]:
+                    mgap[a] = g
+                if g > mgap[b]:
+                    mgap[b] = g
+        bad_n, bad_score = -1, None
+        for n in ok:
+            if cnt[n] >= 2:
+                score = (2, mgap[n])
+            elif cnt[n] == 1 and (n == 0 or n == SEG_N - 1):
+                score = (1, mgap[n])
+            else:
+                continue
+            if bad_score is None or score > bad_score:
+                bad_n, bad_score = n, score
+        if bad_n < 0 or len(ok) - 1 < MIN_VALID:
+            break                      # 没找到，或者剔了就不够段数了
+        v[bad_n] = NO_LINE
+        dropped.append(bad_n)
+    return v, dropped
 
 
 # ============================================================
@@ -494,7 +559,11 @@ def main():
                         img.draw_rectangle(pick[3])
 
             # ---------- 算偏差 ----------
-            move_x, move_turn, line_none = calc_error(line_point)
+            # ㉒ 先剔误选块再算偏差：move_x 取「最近的有效段」= 画面最下面那一行，
+            #    那一行一个脏块就能让 move_x 变成 -135，P 立刻满舵往反方向打。
+            #    这里必须用过滤后的 ctrl_point 做控制，line_point 原样留着给调试打印看。
+            ctrl_point, rejected = reject_outlier_segments(line_point)
+            move_x, move_turn, line_none = calc_error(ctrl_point)
             valid = SEG_N - line_none
             if valid >= MIN_VALID:
                 ever_acquired = True
@@ -511,8 +580,8 @@ def main():
             # 最远有效段的偏差：弯还没到就先减速用
             far_err = 0
             for n in range(SEG_N):
-                if line_point[n] > NO_LINE:
-                    far_err = line_point[n]
+                if ctrl_point[n] > NO_LINE:
+                    far_err = ctrl_point[n]
                     break
 
             # ① 认直角：近段大幅偏 + 远段丢得差不多
@@ -647,9 +716,10 @@ def main():
             frame += 1
             if DEBUG_PRINT and frame % PRINT_EVERY == 0:
                 # st=1 表示正在定角转弯；deg=定角累计/丢线累计；lost=连续丢线帧数
-                print(("pts={} mx={:.1f} mt={:.1f} fwd={:.0f} valid={} "
+                # rj=本帧被剔掉的误选段号（[] = 干净），一直非空说明那段位置在漏干扰
+                print(("pts={} rj={} mx={:.1f} mt={:.1f} fwd={:.0f} valid={} "
                        "st={} deg={:.0f}/{:.0f} lost={}").format(
-                    line_point, mx, mt, fwd_cmd, valid,
+                    line_point, rejected, mx, mt, fwd_cmd, valid,
                     turn_state, turn_deg, lost_deg, stop_count))
             if DEBUG_WIDTH and frame % PRINT_EVERY == 0:
                 # 量线宽用：all = 每段所有候选色块的框宽 b[2]（像素）

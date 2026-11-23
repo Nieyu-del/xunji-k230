@@ -397,10 +397,14 @@ def main():
                 # 阈值走「帧间收敛」：入参是本段上一帧收到了哪儿，而不是每帧从 THRESH_HI 重来。
                 # 以前 seg_thr[n] 只写不读（这里传的是常量），等于每帧都把收敛代价重付一遍。
                 blobs, used_thr = find_blobs_in_segment(img, roi, seg_thr[n])
-                if len(blobs) > 1 and used_thr > THRESH_MIN:
-                    seg_thr[n] = max(THRESH_MIN, used_thr - THRESH_STEP)    # 有干扰：下帧收紧
+                if len(blobs) > 1:
+                    # 有干扰：下帧收紧。到底（THRESH_MIN）还多目标就停在原地，
+                    # 不能再写 "and used_thr > THRESH_MIN"，否则阈值到 15 时会走 else
+                    # 弹回 18、18>15 又收回 15，形成 15<->18 两帧周期的死循环，
+                    # 阈值每帧跳一次 → blob 中心每帧跳一次 → 车一左一右。
+                    seg_thr[n] = max(THRESH_MIN, used_thr - THRESH_STEP)
                 else:
-                    seg_thr[n] = min(THRESH_HI, used_thr + THRESH_RECOVER)  # 干净：慢慢放开
+                    seg_thr[n] = min(THRESH_HI, used_thr + THRESH_RECOVER)  # 干净/丢段：慢慢放开
                     # 回弹这半边不能省：只收紧不放开，阈值会一路降到 THRESH_MIN 锁死，
                     # 等车开到暗处或远处线变浅时就再也找不回来了
                 # 官方 wiki：blob[0:4]=[x,y,w,h]，blob[4]=pixels，blob[5]=cx

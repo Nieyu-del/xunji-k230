@@ -131,6 +131,11 @@ USE_DEAD_RAMP  = False         # 直道死区 + 输出斜坡。默认关：闭�
                                # 想复现「左右摆」或做对照实验再开回 True
 USE_LOST_FIX   = True          # 丢线不再无限沿用旧转头
 CROSS_FILTER   = True          # 交点（横竖线相交）挑窄块
+USE_HEADING_TURN = True        # 转头通道改由「线在画面里的倾角」驱动（远段-近段），
+                               # 而不是偏差本身。False = 回退到老的 move_turn 写法。
+                               # 直道上这一项恒为 0 → 不转头，只靠 mx 横移，
+                               # 车身朝向不动，偏差就不会因为「转了头」而反向。
+                               # 详见下面 et 那段的注释：老写法才是直道左拐右拐的根源
 
 # --- 直道蛇形 / 过弯突然斜冲 ---
 # 死区与双斜坡：默认随 USE_DEAD_RAMP=False 停用，数值只在与原版做对照时才有意义
@@ -184,9 +189,12 @@ CAM_LOCK   = True              # 锁定曝光/增益。跑车途中自动曝光�
 #  整体太快                          → FORWARD 调小(80→70)；只想减速就只动它，别同时降 WHEEL_MIN
 #  慢侧轮子看着不转（两侧从不同时动）→ WHEEL_MIN 加大(35→45)，代价是转向额度变少
 #  小弯转不动、贴外侧走              → FWD_MIN 加大(68→75)：它和转向额度是同一个预算
-#  直道还是左右摆 / 每秒拐一下       → 先确认 USE_DEAD_RAMP 没被开回 True；
-#                                      再把 PID_X/PID_T 的 P 一起乘 0.7（满舵偏差就跟着放大 1.4 倍）
+#  直道还是左右摆 / 每秒拐一下       → 先确认 USE_HEADING_TURN=True（默认就是）；
+#                                      再确认 USE_DEAD_RAMP 没被开回 True；
+#                                      仍摆再把 PID_X/PID_T 的 P 一起乘 0.7（满舵偏差放大 1.4 倍）
 #  直道走不直但摆得很慢（几十秒一次）→ 是积分在慢慢攒：imax 调小(6→3)，不要只降 P
+#  直道好了但弯道转不过去            → 抬 FWD_MIN(68→75) 给它更多额度，别把 P 加回去
+#                                      老是「远段丢线就转不动」说明视野太短，见 USE_HEADING_TURN 注释
 #  丢线后绕圈不停                    → LOST_MAX_DEG 调小(180→120)
 #  丢线一直往反方向找线              → LOST_TURN = -60
 #  走完直角不动了                    → LOST_FWD 加大(20→30)、LOST_MAX_DEG 加大
@@ -524,7 +532,18 @@ def main():
                 stop_count = 0
                 lost_deg = 0.0
                 ex = 0 if (USE_DEAD_RAMP and abs(move_x) < DEAD_X) else move_x
-                et = 0 if (USE_DEAD_RAMP and abs(move_turn) < DEAD_T) else move_turn
+                # 转头误差：默认取「线在画面里的倾角」= 远段偏移 - 近段偏移。
+                # 直道整体平移时，6 段偏移几乎同值 → et = 0 → 不转头，只靠 mx 横移。
+                # 弯道时近远段一正一负 → et 直接就是几十到上百 px → 才有转头。
+                #
+                # ⚠️ 老写法 et = move_turn（偏差的递推加权）是直道左拐右拐的机械根源：
+                # 直道平移时 move_turn 就等于那个偏差值，于是「线偏了 → 转头 → 车身角度
+                # 变了 → 线在画面里反向偏 → 反向转头」，形成无法靠调参消掉的振荡。
+                # 麦轮车纠直道本来就该用横移，不该动车头；动一次头就要再纠回来一次。
+                # 符号：远段比近段偏右 = 前方该往右走 = et > 0 = mt > 0（与 TURN_SIGN 一致）。
+                et = (far_err - move_x) if USE_HEADING_TURN else move_turn
+                if USE_DEAD_RAMP and abs(et) < DEAD_T:
+                    et = 0
                 mx = pid_x.get_pid(ex, 1)
                 mt = max(-CMD_MAX, min(CMD_MAX, pid_turn.get_pid(et, 1)))  # 限幅无条件
                 # 死区 + 双斜坡整套默认关闭（USE_DEAD_RAMP=False）。

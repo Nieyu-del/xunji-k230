@@ -142,15 +142,17 @@ USE_HEADING_TURN = False       # 转头误差源：True=远段-近段（倾角�
                                # 「车头歪」与「车平移」分不开：横移 2cm 与车头歪 10° 的 et 几乎相等
                                # （5.89 vs 5.67）。结果位置被 mx 拉回中线、车头偏角留着 → 斜着走；
                                # 弯道还容易转不停。真要解决得测姿态（轮速里程计），不是改这个开关。
-# --- 弯道增益调度（⑰）---
+# --- 弯道增益调度（⑰ 起，⑳ 改判据与作用对象）---
 # 直道要软、弯道要硬，同一组 P 做不到：⑬ 的 0.9 直道不摆但弯道太肉，⑫ 的 2.4 弯道有劲但直道
-# 一左一右。判据用「6 段偏差的极差」——它对整体平移严格免疫，只反映曲率：
-#   直道平移 100px：6 段同值 -> curv = 0
-#   弯道：近段 +10 远段 +40（同号、近小远大）-> curv = 30
-# 所以直道缩到 CURV_MIN，弯道放大到 1.0，中间线性过渡（不用 if/else 硬切，交界处会跳一下）。
+# 一左一右。判据 ⑳ 起改用 |move_turn - move_x|（旧版是 6 段极差 max-min）：
+#   直道：move_turn 由 6 段递推收敛到 move_x -> 差值≈0（且对每段独立噪声免疫）
+#   弯道：move_turn 偏重远段、move_x 是最近段 -> 差值≈远段-近段，缓弯约 22、中等弯约 76
+# 旧 max-min 的坑：每段独立噪声 σ 下极差期望≈2.5σ，噪声越大 curv 越大、增益越高，正反馈。
+# ⚠️ CURV_MIN 现在只作用在**转头 mt** 上；横移 mx 不缩（mx 相位 0、mt 相位 -180°，
+#    缩错那个等于让反相通道继续牵头）。
 USE_CURV_GAIN = True           # False = 关掉调度，回到单一增益（对照用）
-CURV_REF = 40                  # 极差到这个值（px）认为在弯道，增益给满
-CURV_MIN = 0.4                 # 直道的增益系数：0.4 × 2.4 = 0.96，接近 ⑬ 实测不摆的 0.9
+CURV_REF = 40                  # 差值到这个值（px）认为在弯道，mt 给满
+CURV_MIN = 0.4                 # 直道时 mt 的系数；mx 不受它影响
 
 # --- 直道蛇形 / 过弯突然斜冲 ---
 # 死区与双斜坡：默认随 USE_DEAD_RAMP=False 停用，数值只在与原版做对照时才有意义
@@ -576,13 +578,17 @@ def main():
                         pid_turn.reset_I()
                     mt = max(last_out_t - RAMP_T, min(last_out_t + RAMP_T, mt))
                     mx = max(last_mx - RAMP_CMD, min(last_mx + RAMP_CMD, mx))
-                # ⑰ 弯道增益调度：直道按 CURV_MIN 缩、弯道放大到 1.0，中间线性过渡。
-                # valid < 3 时不启用——远段丢失多是急弯，那时极差会被低估，必须保持全增益。
+                # ⑰/⑳ 弯道增益调度：直道按 CURV_MIN 缩、弯道放大到 1.0，中间线性过渡。
+                # valid < 3 时不启用——远段丢失多是急弯，那时差值会被低估，必须保持全增益。
+                # ⑳ 判据 max-min → |move_turn - move_x|：move_turn 是 6 段递推加权（自带平滑），
+                #   直道上与 move_x 相等 → 差值≈0 且对每段独立噪声免疫；弯道上偏重远段 → 差值大。
+                #   旧 max-min 在每段噪声 σ 下期望≈2.5σ，「地板越花→curv 越大→mc 越高→越抖」
+                #   是正反馈；实测 σ=4px 时直道 mc 被顶到 0.52~0.70，调度等于白做。
+                # ⑳ 只缩 mt 不缩 mx：mx 直接给横移（相位 0），mt 要经「车头角→位移」两层积分
+                #   （相位 -180°），反相的两个通道驱动同一个误差就会振荡。仿真 fps10/d3：19.4→9.1px。
                 if USE_CURV_GAIN and valid >= 3:
-                    vals = [v for v in line_point if v > NO_LINE]
-                    curv = max(vals) - min(vals)
+                    curv = abs(move_turn - move_x)
                     mc = CURV_MIN + (1.0 - CURV_MIN) * min(1.0, curv / CURV_REF)
-                    mx *= mc
                     mt *= mc
                 # 以下三项独立于开关，始终生效
                 mx = max(-MX_MAX, min(MX_MAX, mx))

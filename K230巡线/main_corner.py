@@ -1,0 +1,574 @@
+# -*- coding: utf-8 -*-
+"""
+K230 巡线 · 原帖移植版
+====================================================================
+算法全部来自《智能视觉组麦轮+OpenMV循赛道》
+（qidao123 论坛，thread-391510），逐条对应，不混入上一版的任何判据：
+
+  原帖                                    →  本文件
+  ------------------------------------------------------------------
+  Way_Finding()：从最底行逐行往上爬线      →  find_line()
+  每行找左右黑边界，(left+right)/2         →  _row_center()
+  爬到中线是黑的就 break                   →  fill >= CROSS_FILL 时 break
+  translation = midline[Row] - Col/2       →  rows[0]
+  spin = sum(midline[Row..65])/(Row-k)-Col/2 →  sum(rows)/len(rows)  等权平均
+  PID1 = straight + T + S                  →  mx / mt 直接乘系数（K230 端无 PID）
+  straight = 300 - 1.4|S| - 0.7|T|         →  fwd = FORWARD - K_FWD_MT*|mt|
+  if(|spin|<5) spin=0                      →  SPIN_DEAD
+  if(spin>20)  T = -1.5|T| - 0.9|S|        →  DRIFT：mx 反打（往弯外甩）
+  translation 超出 40..160 → 停车            →  |T| > MAX_TRANS 时停车
+  没有线 → McNamm_Set(0,0,0)                →  没有底行 / 行数不够 → 停车
+
+【与上一版 main.py 的根本区别】
+上一版把 translation 和 spin 做成「同一个误差的两种加权」，再送进双位置 PID；
+原帖是「底行偏差 = 位置」「全行平均偏差 = 航向」，两个量直接乘系数叠加。
+这就是为什么原帖只有 62 行、没有积分、没有死区曲线，却不会振荡 ——
+位置环根本不存在，稳态误差由 STM32 的速度环闭合。
+
+【本文件只保留四处本地化，其余全部照抄】
+1. 零反转 shape_out()。原帖允许轮子反转（target 可以为负），我们的实车不行。
+   这是硬约束，不是可选项：慢轮 ≥ WHEEL_MIN，快轮 ≤ WHEEL_MAX，超了等比缩放。
+2. fwd 的可调范围被压到 87~92。原帖 straight 从 300 一路降到 ~216（-28%），
+   但零反转下 fwd 降 = 转向额度 cap 一起降（cap 顶点在 fwd=87.5），
+   照抄会自我削弱：越飘 fwd 越低 → cap 越小 → mt 被截得越小 → 反而转不动。
+3. 逐行扫描的窗口和步长。原帖 Col=160、爬 54 行；我们是 320 宽、60 行窗口，
+   为了帧率只爬 LINE_ROWS 行、每行只在上一行中点 ±LINE_HALF 内扫。
+   get_pixel 是 Python 层调用，全宽逐像素会把帧率打到个位数（见 LINE_STEP 注释）。
+4. DRIFT_HEADING_MIN（默认 0 = 按原帖）。原帖的飘移在「直道平行偏出」时会误反打，
+   这个参数是给实车留的出口，不开就等于没加。
+
+【本文件在 main_origin.py 之上只加了一件事：直角状态机】
+
+原帖没有直角。通读全文，TOC 只有「找路 / 循路 / 效果视频 / 飘移 / 画面裁切」，
+"直角"、"十字"、"环岛" 一次都没出现 —— 它的赛道是连续弯道。
+所以它的控制律在尖锐 90° 处的输出必然是 0：车正对直角时，底行中点 = 画面中心，
+每行中点 = 画面中心，translation = spin = 0，两个量乘任何系数还是 0。
+
+实测（合成 L 形胶带，线宽 20px，折角无过渡）：
+  离折角 52 行 → mt = 0.0
+  离折角  4 行 → mt = 7.0   （R = 13b，方向对但等于没转）
+  满舵需要 58~62，差 8 倍。
+
+所以加一个独立状态：
+  触发  hit_cross 且横带只往一侧延伸 → 记住方向
+  执行  mt = ±CORNER_MT、mx = 0、fwd = CORNER_FWD（开环硬转，不走 PID/比例）
+  退出  底行重新看到"竖直的"线（rows[0] 与 rows[-1] 的差 < 阈值）连续 2 帧
+        或超时 CORNER_MAX_MS
+  冷却  退出后 CORNER_COOLDOWN_MS 内不再触发，防止残余横带把车转成螺旋
+
+方向判据（在横线那一行做全宽扫描，比较交界左右的黑占比）实测：
+  右折 L → 左 0.00 / 右 1.00        左折 L → 左 1.00 / 右 0.00
+  T 形/十字 → 左 1.00 / 右 1.00 → 判不出 → 不进入状态，照原样直行
+  左右两侧任一采样区宽度 < 20px（车贴边）→ 也判不出，不冒险
+
+【上板前必做】
+A. 阈值编辑器量黑线灰度，填 THRESH_HI。78 是别人场地的值。
+B. **先测 fps**。这一版是逐行像素扫描，比上一版的 find_blobs 重。
+   如果掉到 10fps 以下，先调 LINE_STEP 2→3，再调 LINE_HALF 40→30。
+C. 架空试跑：手推车看 mx 方向对不对（线在右边应该 mx>0）。
+D. 直角一定先低速试（STM32 的 APP_SPEED_SCALE_PCT 降到 50）。
+   状态机是开环的，CORNER_MAX_MS 之前它不会自己收手。
+"""
+
+import time
+import os
+from media.sensor import *
+from media.display import *
+from media.media import *
+from machine import UART, FPIOA
+
+# ============================================================
+# 一、可调参数
+# ============================================================
+
+# --- 画面几何 ---
+IMG_W = 320
+IMG_H = 240
+WIN_X = 0
+WIN_Y = 180                     # 只看下方 60 行（合原帖「只遍历 60 行」）
+WIN_H = 60
+MIDPOINT = IMG_W // 2           # 160，原帖的 Col/2
+
+# --- 黑线灰度 ---
+THRESH_HI = 78                  # ≤ 它算黑。⚠️ 必须用阈值编辑器实量
+                                # 原帖用 Otsu 自动阈值；我们锁了曝光，固定阈值更稳，
+                                # 但换场地/换灯光必须重量。
+
+# --- 逐行爬线 ---
+LINE_ROWS = 30                  # 最多爬多少行（原帖 54 行）。越多 spin 越平滑、越慢
+LINE_STEP = 2                   # 每几行取一行。2 → 覆盖 60 行窗口的整幅
+                                # ⚠️ 帧率不够就 3 或 4，代价是 spin 抖动变大
+LINE_HALF = 40                  # 每行只在「上一行中点 ±40px」内找，而不是全宽 320。
+                                # 线是连续的，相邻行偏移不会超过 40；超了说明是直角，
+                                # 那一行返回 None → 停止爬线（跟原帖 break 同一个效果）。
+                                # 调到 60 更耐偏但更慢；调到 25 更快但急弯会提前断
+CROSS_FILL = 0.85               # 本行「搜索窗口内黑像素占比」超过它就是横线。
+                                # 命中 = 原帖的「中线爬到黑色 → break」：这一行和更远的
+                                # 行全部不算，spin 只用横线之内（下方）的行。
+                                # 为什么不用「黑跨度 > 85px」：_row_center 只在上一行中点
+                                # ±LINE_HALF 内扫，整行横线时量到的跨度上限就是 2×40=80，
+                                # 永远够不到 85 → 判据恒不成立（自检抓到的 bug）。
+                                # 改用占比：真线宽 20px 在 80px 窗口里只占 25%，
+                                # 横线铺满窗口占 100%，余量极大。
+
+# --- 原帖三量 → 指令（比例系数按 300:92 折算）---
+# 原帖：translation = 3.1*(raw-100)、spin = 2.6*(raw-100)、straight = 300
+# 折算：系数 × (FORWARD / 300)
+K_SPIN = 0.80                   # 2.6 × 92/300 = 0.797。spin(px) → mt
+K_TRANS = 0.45                  # 3.1 × 92/300 = 0.95，这里取 0.45。
+                                # 为什么减半：原帖允许反转，mx 可以随便大；
+                                # 我们 |mx|+|mt| ≤ cap(62)，mx 吃多了 mt 就没了。
+                                # 实车若「贴内线不干脆」可加到 0.6，代价是半径变大
+SPIN_DEAD = 3.0                 # 原帖 if(|spin指令|<5) spin=0，折算 ≈1.9px。
+                                # 我们取 3：6 段→30 行的等权平均比原帖 54 行噪声大
+
+# --- 飘移（原帖「四、飘移」）---
+DRIFT_ON = True                 # 关掉就退回原帖第一版（贴内线走，不甩尾）
+DRIFT_ENTER = 20.0              # |mt| 超过它才开始飘。原帖是 |spin指令|>20，
+                                # 折算 ≈7.7px×K_SPIN=6.2；这里放大到 20，
+                                # 因为零反转下 mt=20 才是「明显在转弯」，再小飘了会摆
+DRIFT_K_TRANS = 0.46            # 1.5 × 92/300 = 0.46
+DRIFT_K_SPIN = 0.28             # 0.9 × 92/300 = 0.28
+                                # 反打量 = -(0.46|mx| + 0.28|mt|)
+                                # mt=45、mx=14 → 反打 19，方向与 mt 相反 = 往弯外甩
+
+# --- 前进量（原帖 straight = 300 - 1.4|spin| - 0.7|translation|）---
+FORWARD = 92                    # 直道基础前进量
+FWD_MIN = 87                    # 最低前进量。87.5 是零反转额度顶点：
+                                # cap = min(fwd-25, 150-fwd)，fwd=87.5 时 cap=62.5 最大
+                                # → R = b*fwd/cap 最小（1.40b）。再降 fwd 额度反而变小
+K_FWD_MT = (FORWARD - FWD_MIN) / 60.0   # = 0.083。mt=60 时才降到底（92→87）。
+                                # 原帖比例是 1.4×92/300=0.43（mt=60 时降 26），
+                                # 照抄会让 fwd=66 → cap=41 → mt 被截到 41，自我削弱
+
+# --- 零反转约束（shape_out 用）---
+WHEEL_MIN = 25                  # 慢轮下限。占空比 = 10% + (cmd×scale/150)×90%，
+                                # scale=80 时 25 → 22.0%（实测能转）
+WHEEL_MAX = 150                 # 必须等于 STM32 的 APP_WHEEL_CMD_MAX
+MX_MAX = 22                     # 横移上限。原帖没有这个限制，我们是拿它保住 mt 的额度
+CMD_MAX = 100                   # 协议量程，对应 STM32 的 APP_CMD_MAX
+
+# --- 停车判据（原帖：translation 超出 40..160 就 McNamm_Set(0,0,0)）---
+MIN_ROWS = 4                    # 正常爬线时至少要爬到几行，低于它算「线丢了」。
+                                # 30 行的 13%。原帖没有这个门限（它底行一定有值，
+                                # 停车判据是偏差 >60px），我们加它是为了挡住「只爬到
+                                # 1~2 行、全是大噪声却照样满舵」。
+                                # 注意：因撞横线而停（hit_cross）不走这条，见主循环。
+MAX_TRANS = 60                  # 原帖的「偏离赛道就停车」：moving[2]>=160 或 <=40，
+                                # 换算成偏差就是 |translation| > 60px。
+                                # 这条必须留：底行偏差大到 60px 说明车已经不在线上了，
+                                # 这时候算出来的 spin 全是脏块，继续走就是乱冲。
+
+# --- 直角状态机（原帖没有，见文件头）---
+CORNER_ON = True                # 关掉 = 退回 main_origin.py 的行为（直角直冲）
+CORNER_MT = 58                  # 硬转角速度。fwd=87 时 cap=62，58 留 4 点余量。
+                                # mt=58 → 四轮 145/29/145/29，慢轮 29 > WHEEL_MIN(25)，不反转
+CORNER_FWD = 87                 # 转弯时的前进量。87 是 cap 顶点（=62），不降：
+                                # 零反转下 R = b·fwd/mt，降 fwd 会让 R 变大，越降越转不过来
+CORNER_MIN_MS = 200             # 至少硬转这么久才允许退出。防"刚起步就被一帧旧竖线骗退出"
+CORNER_MAX_MS = 1200            # 超时强制退出。按 0.4m/s、R=1.4b(24cm) 估算 90° 约 950ms；
+                                # 转速若更快（麦轮满舵实测可能 150°/s）则 600ms 就够。
+                                # ⚠️ 这是实车第一个要调的旋钮：
+                                #    转过头（拐成掉头）→ 调小；拐不到 90° → 调大
+CORNER_EXIT_SLOPE = 8           # 退出判据：rows[0] 与 rows[-1] 之差小于它 = 线在画面里是竖直的
+                                # = 车身已经和新的一条边平行 = 90° 转完了。
+                                # 45° 时这个差约 58px，80° 时约 10px，8 是"基本对齐"的门槛
+CORNER_EXIT_TRANS = 55          # 退出时底行偏差上限。只做防脏值，不要求居中 ——
+                                # 硬转一个 90° 之后车身通常横向偏出去十几厘米，
+                                # 要求居中会逼着它继续转过 90° 变成掉头。
+                                # 实测方向判据在 valid 小到 3 时仍然正确（左右黑 0.00/1.00），
+                                # 所以这个门限可以放得很宽，真正的判据是 slope
+CORNER_EXIT_HOLD = 2            # 连续满足几帧才退出
+CORNER_COOLDOWN_MS = 600        # 退出后多久不再触发。防残余横带把车转成螺旋
+CORNER_DIR_BIAS = 0.30          # 方向判据：左右黑占比之差超过它才认方向。
+                                # 实测 L 形是 0.00 vs 1.00（差 1.0），T 形是 1.00 vs 1.00（差 0）
+CORNER_DIR_MIN_PX = 20          # 交界某一侧的采样区窄于它就不判方向（车贴边时会退化）
+CORNER_DIR_STRIDE = 4           # 方向扫描的像素步长。320/4 = 80 次 get_pixel，
+                                # 只有撞横线时每帧做一次，不影响正常帧率
+CORNER_TRIGGER_ROWS = 3         # 横线下方至少还剩这么多行才允许进入状态。
+                                # 实测 valid=3 时方向判据仍然准（0.00 vs 1.00），
+                                # 再少（0~2 行）就可能是车已经骑在胶带上了，那时左右
+                                # 都是黑的、判不出方向 → 不进入，停车（安全但不优雅）
+DRIFT_HEADING_MIN = 0.0         # 飘移的「航向门限」：|spin - translation| 小于它就不飘。
+                                # 0.0 = 严格按原帖（只看 |mt|）。
+                                # ⚠️ 原帖的已知缺陷（已实测确认）：车在直道上平行偏出
+                                # 60px 时，translation 和 spin 都是 60 → |mt|=42>20
+                                # → 触发反打 → mx=-19.5 往左，而车需要往右
+                                # → 越偏越远。设成 8~12 可以挡住这种误触发
+                                #（真弯的 spin - translation 一般 >15），代价是极缓的
+                                # 弯不飘。先跑 0.0，真出现「直道跑偏反而偏出去」再改 10。
+
+# --- UART2 → STM32F103 ---
+UART_TX_PIN = 11
+UART_RX_PIN = 12
+BAUDRATE = 115200
+FRAME_FMT = "M{:d},{:d},{:d}\n"   # M{mx},{fwd},{mt}，各 ±100；全零 = 停车
+
+# --- 调试 ---
+DEBUG_DISPLAY = False
+DEBUG_PRINT = False             # 跑车必须 False
+PRINT_EVERY = 10
+FPS_EVERY = 30
+SENSOR_ID = 2
+CAM_LOCK = True
+
+
+# ============================================================
+# 二、零反转整形（本文件唯一的输出口）
+# ============================================================
+def shape_out(mx, mt, fwd):
+    """把 (mx, mt, fwd) 压到「四个轮子目标值都不反号」的范围里。
+
+    麦轮逆解：LF=y+x+z, RF=y-x-z, LR=y-x+z, RR=y+x-z（x=mx, y=fwd, z=mt）。
+    最慢的轮子是 fwd-|mx|-|mt|，最快的轮子是 fwd+|mx|+|mt|，所以约束是
+        fwd - (|mx|+|mt|) >= WHEEL_MIN     且     fwd + (|mx|+|mt|) <= WHEEL_MAX
+    也就是 |mx|+|mt| <= min(fwd-WHEEL_MIN, WHEEL_MAX-fwd) = cap。
+
+    超了只能等比缩放，不能截断：截断会把某一路清零而另一路照旧，
+    下一帧误差还在、积分还在，一放开就是整股爆出来（实车表现是左右横冲）。
+    """
+    mx = max(-MX_MAX, min(MX_MAX, mx))
+    mt = max(-CMD_MAX, min(CMD_MAX, mt))
+    cap = min(max(0.0, fwd - WHEEL_MIN), max(0.0, WHEEL_MAX - fwd))
+    s = abs(mx) + abs(mt)
+    if s <= cap:
+        return mx, mt
+    if cap <= 0.0:
+        return 0.0, 0.0
+    k = cap / s
+    return mx * k, mt * k
+
+
+# ============================================================
+# 三、找线：逐行爬线（原帖 Way_Finding 的单线版）
+# ============================================================
+def _find_seed(img, y):
+    """底行找起点：从画面中心向左右交替扩展，取最近的黑色像素。
+
+    原帖是「检查中心是否黑，不是就从 5 或 Col-5 开始」—— 它假设赛道是
+    两条黑边线夹一条白路。我们是单条黑线，所以改成从中心找最近的黑。
+    """
+    if img.get_pixel(MIDPOINT, y) <= THRESH_HI:
+        return MIDPOINT
+    for d in range(2, MIDPOINT, 2):
+        if img.get_pixel(MIDPOINT - d, y) <= THRESH_HI:
+            return MIDPOINT - d
+        if img.get_pixel(MIDPOINT + d, y) <= THRESH_HI:
+            return MIDPOINT + d
+    return None
+
+
+def _row_center(img, y, start):
+    """在 y 行、以 start 为中心的 ±LINE_HALF 内，返回 (中线偏移, 黑色占比)。
+
+    中线偏移 = 本行所有黑像素 min/max 的中点 - MIDPOINT，跟原帖
+    (leftline+rightline)/2 - Col/2 完全一致（原帖的 leftline/rightline 就是
+    从当前中点往左右扫到的黑边界，等价于本行黑像素的 min/max）。
+
+    黑色占比 = 命中的黑像素数 / 扫描宽度，用来判横线：真线 20px 宽在 80px
+    窗口里占 25%，横线铺满占 100%。
+    返回 (None, 0.0) 表示这一行在窗口内没找到黑。
+    """
+    lo = start - LINE_HALF
+    if lo < 0:
+        lo = 0
+    hi = start + LINE_HALF
+    if hi > IMG_W:
+        hi = IMG_W
+    if hi <= lo:
+        return None, 0.0
+    left = -1
+    right = -1
+    cnt = 0
+    for x in range(lo, hi):
+        if img.get_pixel(x, y) <= THRESH_HI:
+            if left < 0:
+                left = x
+            right = x
+            cnt += 1
+    if left < 0:
+        return None, 0.0
+    return (left + right) // 2 - MIDPOINT, float(cnt) / (hi - lo)
+
+
+def find_line(img):
+    """从窗口最底行往上逐行爬。返回 (rows, hit_cross, cross_y, junction_x)。
+
+    rows[0] 是最近的一行，值为该行中线相对画面中心的偏移（px），正值 = 线在右边。
+    hit_cross 表示「是因为撞到横线才停的」（区别于「线真的没了」）—— 这两个在
+    主循环里的处理不同：撞横线时车已经进路口了，必须继续走，不能停。
+    cross_y / junction_x 只在 hit_cross 为真时有意义：横线所在的那一行，
+    以及进入横线前最后一行的中线绝对 x（= 竖线与横线的交界）。
+
+    横线处理严格对应原帖的 `if img[中线]==black: break`：
+    一旦某行的黑色占比超过 CROSS_FILL，这一行以及它之上（更远）的所有行
+    全部不算。spin 只用横线之内（下方）的行算 —— 跟原帖「爬到一个地方就
+    不爬了，用已经爬到的那些行」是同一个语义。
+    """
+    rows = []
+    y = WIN_Y + WIN_H - 1          # 239，窗口最底行
+    seed = _find_seed(img, y)
+    if seed is None:
+        return rows, False, -1, MIDPOINT
+    start = seed
+    hit_cross = False
+    for _ in range(LINE_ROWS):
+        if y < WIN_Y:
+            break
+        c, fill = _row_center(img, y, start)
+        if c is None:
+            break                  # 这一行没线，更远的也不爬了
+        if fill >= CROSS_FILL:
+            hit_cross = True       # 横线 → 原帖的 break
+            return rows, True, y, start
+        rows.append(c)
+        start = c + MIDPOINT       # 下一行以上一行的中点为起点（转回绝对坐标）
+        y -= LINE_STEP
+    return rows, hit_cross, -1, MIDPOINT
+
+
+def cross_direction(img, y, junction_x):
+    """在横线那一行做一次全宽扫描，判断胶带往哪一侧延伸。
+
+    返回 -1 = 往左折、+1 = 往右折、0 = 判不出（T 形/十字/车贴边）。
+
+    原理：尖锐 90° 的胶带只往一侧拐，横线那一行在交界左边是地板（白）、
+    右边是胶带（黑），或反过来。T 形/十字两边都是黑的 → 判不出 → 不转。
+    实测：右折 L 左 0.00/右 1.00，左折 L 左 1.00/右 0.00，T 形 1.00/1.00。
+    """
+    lo = junction_x - LINE_HALF
+    hi = junction_x + LINE_HALF
+    if lo < 0:
+        lo = 0
+    if hi > IMG_W:
+        hi = IMG_W
+    if lo < CORNER_DIR_MIN_PX or IMG_W - hi < CORNER_DIR_MIN_PX:
+        return 0                   # 交界贴边，两侧采样区不对称，不冒险
+
+    lc = 0
+    ln = 0
+    for x in range(0, lo, CORNER_DIR_STRIDE):
+        ln += 1
+        if img.get_pixel(x, y) <= THRESH_HI:
+            lc += 1
+    rc = 0
+    rn = 0
+    for x in range(hi, IMG_W, CORNER_DIR_STRIDE):
+        rn += 1
+        if img.get_pixel(x, y) <= THRESH_HI:
+            rc += 1
+    if ln == 0 or rn == 0:
+        return 0
+    lf = float(lc) / ln
+    rf = float(rc) / rn
+    if rf - lf > CORNER_DIR_BIAS:
+        return 1
+    if lf - rf > CORNER_DIR_BIAS:
+        return -1
+    return 0
+
+
+# ============================================================
+# 四、原帖三量：translation / spin
+# ============================================================
+def compute_error(rows):
+    """translation = 底行偏差；spin = 所有行偏差的等权平均。
+
+    这两个量在物理上是正交的，不是「同一个误差的两种加权」：
+      直道上两者相等（都是线的横向偏移）
+      斜着压线时两者不等，差值就是航向 —— 这正是原帖「translation 修平行偏差、
+      spin 修角度」的由来。上一版把它们当成同一个量喂进双 PID，才会互相抵消。
+
+    注意 spin 包含底行（原帖 range(Row,65,-1) 是从 Row 开始的），
+    底行在 30 行里只占 1/30，影响可忽略，但保持与原文一致。
+    """
+    trans = rows[0]
+    spin = float(sum(rows)) / len(rows)
+    return trans, spin
+
+
+# ============================================================
+# 五、控制：原帖公式 + 飘移 + 零反转
+# ============================================================
+def control(trans_px, spin_px):
+    """原帖三量 → (mx, mt, fwd)。全部是代数，没有积分、没有状态机。"""
+    # 1. spin → mt，直道死区（原帖 if(|spin|<5) spin=0）
+    if abs(spin_px) < SPIN_DEAD:
+        mt = 0.0
+    else:
+        mt = spin_px * K_SPIN
+
+    # 2. translation → mx（正常：往线的方向平移，贴着内线走）
+    mx = trans_px * K_TRANS
+
+    # 3. 飘移：原帖「四、飘移」——mt 够大时把 mx 反打到弯的外侧
+    #    if(spin>20) translation = -1.5|T| - 0.9|S|
+    #    符号：mt>0 是右转，反打就是往左（mx<0），车头朝内、车身往外 → 侧滑角
+    heading = spin_px - trans_px    # 直道平行偏移时两者相等 → 0；真弯里远段偏得多 → 大
+    if (DRIFT_ON and abs(mt) > DRIFT_ENTER
+            and abs(heading) >= DRIFT_HEADING_MIN):
+        s = 1.0 if mt > 0 else -1.0
+        mx = -s * (DRIFT_K_TRANS * abs(mx) + DRIFT_K_SPIN * abs(mt))
+
+    # 4. 前进量：原帖 straight = C - 1.4|S| - 0.7|T|，比例压到零反转能承受的 5 个点
+    fwd = FORWARD - K_FWD_MT * abs(mt)
+    if fwd < FWD_MIN:
+        fwd = FWD_MIN
+
+    # 5. 唯一出口
+    mx, mt = shape_out(mx, mt, fwd)
+    return mx, mt, fwd
+
+
+# ============================================================
+# 六、主流程
+# ============================================================
+def main():
+    fpioa = FPIOA()
+    fpioa.set_function(UART_TX_PIN, FPIOA.UART2_TXD)
+    fpioa.set_function(UART_RX_PIN, FPIOA.UART2_RXD)
+    uart = UART(UART.UART2, baudrate=BAUDRATE,
+                bits=UART.EIGHTBITS, parity=UART.PARITY_NONE,
+                stop=UART.STOPBITS_ONE)
+
+    sensor = Sensor(id=SENSOR_ID)
+    sensor.reset()
+    sensor.set_framesize(width=IMG_W, height=IMG_H, chn=CAM_CHN_ID_0)
+    sensor.set_pixformat(Sensor.GRAYSCALE, chn=CAM_CHN_ID_0)
+
+    if DEBUG_DISPLAY:
+        Display.init(Display.VIRT, width=IMG_W, height=IMG_H, to_ide=True)
+    MediaManager.init()
+    sensor.run()
+
+    # 自动曝光会让黑线灰度一路漂，THRESH_HI 就失准了。先跑几帧收敛再锁死。
+    if CAM_LOCK:
+        try:
+            for _ in range(8):
+                sensor.snapshot(chn=CAM_CHN_ID_0)
+            sensor.set_auto_exposure(False)
+            sensor.set_auto_gain(False)
+            print("[INFO] 曝光/增益已锁定")
+        except Exception as e:
+            print("[INFO] 锁定曝光失败，保持自动:", e)
+
+    frame = 0
+    fps_t0 = time.ticks_ms()
+
+    # 直角状态机的状态（跨帧保持）
+    corner_dir = 0                  # -1 左转 / +1 右转 / 0 不在直角状态
+    corner_t0 = 0                   # 进入状态的时刻
+    corner_hold = 0                 # 退出判据连续满足了几帧
+    corner_cool_t0 = -CORNER_COOLDOWN_MS - 1   # 上次退出的时刻（冷却用）
+
+    print("[INFO] 原帖移植版 | {}x{} | 窗口 y={}..{} | 爬 {} 行/步长 {} | THRESH<={}".format(
+        IMG_W, IMG_H, WIN_Y, WIN_Y + WIN_H, LINE_ROWS, LINE_STEP, THRESH_HI))
+    print("[INFO] K_SPIN={} K_TRANS={} 飘移={} (进来 {} / 反打 {}·T+{}·S)".format(
+        K_SPIN, K_TRANS, DRIFT_ON, DRIFT_ENTER, DRIFT_K_TRANS, DRIFT_K_SPIN))
+
+    try:
+        while True:
+            os.exitpoint()
+            img = sensor.snapshot(chn=CAM_CHN_ID_0)
+
+            rows, hit_cross, cross_y, junction_x = find_line(img)
+            valid = len(rows)
+            now_ms = time.ticks_ms()
+
+            # ---- 直角状态机（原帖没有，见文件头）----
+            # 触发：撞横线 且 方向判得出来。冷却期内不触发，防止拐完被残余横带再拉进去。
+            if (CORNER_ON and corner_dir == 0 and hit_cross
+                    and valid >= CORNER_TRIGGER_ROWS
+                    and time.ticks_diff(now_ms, corner_cool_t0) > CORNER_COOLDOWN_MS):
+                d = cross_direction(img, cross_y, junction_x)
+                if d != 0:
+                    corner_dir = d
+                    corner_t0 = now_ms
+                    corner_hold = 0
+
+            # 退出：底行重新看到「竖直的」线（车身与新的一条边平行）= 90° 转完了。
+            # 不看"居中"：硬转完通常横向偏出去十几厘米，要求居中会逼它转过头。
+            if corner_dir != 0:
+                elapsed = time.ticks_diff(now_ms, corner_t0)
+                if elapsed >= CORNER_MIN_MS and (not hit_cross) and valid >= MIN_ROWS:
+                    t_exit, _ = compute_error(rows)
+                    slope = abs(rows[0] - rows[-1]) if valid > 1 else 999.0
+                    if abs(t_exit) < CORNER_EXIT_TRANS and slope < CORNER_EXIT_SLOPE:
+                        corner_hold += 1
+                    else:
+                        corner_hold = 0
+                else:
+                    corner_hold = 0
+                if corner_hold >= CORNER_EXIT_HOLD or elapsed >= CORNER_MAX_MS:
+                    corner_dir = 0
+                    corner_cool_t0 = now_ms
+                    corner_hold = 0
+
+            trans = spin = 0.0
+            mx = mt = fwd = 0.0
+            state = "N"
+
+            if corner_dir != 0:
+                # 开环硬转：不走比例/PID，不受 rows 噪声干扰
+                state = "R" if corner_dir > 0 else "L"
+                if valid:
+                    trans, spin = compute_error(rows)   # 只为调试打印，不参与控制
+                mt = CORNER_MT * corner_dir
+                mx = 0.0
+                fwd = CORNER_FWD
+                mx, mt = shape_out(mx, mt, fwd)
+                uart.write(FRAME_FMT.format(int(mx), int(fwd), int(mt)))
+            else:
+                # 三种「不能走」的情形各自处理：
+                #   ① rows 为空 —— 底行就没线（车真的偏出去了 / 整幅全黑）→ 停
+                #   ② rows 太少且不是因为横线 —— 线丢了 → 停
+                #   ③ rows 太少但是撞横线停的 —— 车已经进路口，必须继续走（原帖不停车）
+                # ②③ 必须分开：合并就会退化成「直角处一撞横线就停死」的死锁。
+                stop = (valid == 0) or (valid < MIN_ROWS and not hit_cross)
+                if not stop:
+                    trans, spin = compute_error(rows)
+                    # ④ 原帖的「偏离赛道」判据：底行偏差超过 MAX_TRANS 就 McNamm_Set(0,0,0)
+                    if abs(trans) > MAX_TRANS:
+                        stop = True
+                if stop:
+                    state = "S"
+                    uart.write(FRAME_FMT.format(0, 0, 0))
+                else:
+                    mx, mt, fwd = control(trans, spin)
+                    uart.write(FRAME_FMT.format(int(mx), int(fwd), int(mt)))
+
+            frame += 1
+            if DEBUG_PRINT and frame % PRINT_EVERY == 0:
+                # T=底行偏差 S=全行平均 mt/mx 是发出去的值 valid=爬到几行
+                # st: N=正常 R/L=直角硬转 S=停车
+                print("st={} T={:.0f} S={:.0f} -> mx={:.1f} mt={:.1f} fwd={:.0f} rows={} cross={}".format(
+                    state, trans, spin, mx, mt, fwd, valid, 1 if hit_cross else 0))
+            if frame % FPS_EVERY == 0:
+                now = time.ticks_ms()
+                dt_ms = max(1, time.ticks_diff(now, fps_t0))
+                print("fps={:.1f}".format(FPS_EVERY * 1000.0 / dt_ms))
+                fps_t0 = now
+            if DEBUG_DISPLAY:
+                for k, r in enumerate(rows):
+                    yy = WIN_Y + WIN_H - 1 - k * LINE_STEP
+                    img.draw_cross(r + MIDPOINT, yy, color=(255, 0, 0), size=2)
+                Display.show_image(img)
+
+    except KeyboardInterrupt:
+        print("[INFO] 用户停止")
+    except BaseException as e:
+        print("[ERROR] {}".format(e))
+    finally:
+        uart.write(FRAME_FMT.format(0, 0, 0))
+        if isinstance(sensor, Sensor):
+            sensor.stop()
+        if DEBUG_DISPLAY:
+            Display.deinit()
+        uart.deinit()
+        os.exitpoint(os.EXITPOINT_ENABLE_SLEEP)
+        time.sleep_ms(100)
+        MediaManager.deinit()
+        print("[INFO] 资源已释放")
+
+
+main()

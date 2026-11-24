@@ -51,10 +51,19 @@ K230 巡线 · 原帖移植版
 
 所以加一个独立状态：
   触发  hit_cross 且横带只往一侧延伸 → 记住方向
-  执行  mt = ±CORNER_MT、mx = 0、fwd = CORNER_FWD（开环硬转，不走 PID/比例）
-  退出  底行重新看到"竖直的"线（rows[0] 与 rows[-1] 的差 < 阈值）连续 2 帧
-        或超时 CORNER_MAX_MS
+  执行  两段：
+        ① 盲转  mt = ±CORNER_MT，持续 CORNER_OPEN_MS —— 先快速离开原方向
+        ② 放手  交回闭环。画面里还有线就完全按 spin/trans 走；
+               线彻底出画（valid < MIN_ROWS）才用 CORNER_SOFT_MT 保底慢转
+  退出  底行重新看到"竖直的"线（角度 < CORNER_EXIT_ANGLE）或超时 CORNER_MAX_MS
   冷却  退出后 CORNER_COOLDOWN_MS 内不再触发，防止残余横带把车转成螺旋
+
+为什么不是「一路硬转到视觉判定竖直」（旧行为）：
+  摄像头装在车头前十几厘米。画面底边 = 车头前约 15cm，所以「看到折角」到
+  「车头到折角」只有 15cm 车程；硬转的后半程线已经滑出画面，ang 判据不可能
+  成立，只能等 CORNER_MAX_MS 超时。而超时是按 90° 标定的，遇到「短台阶」
+  （转 90°、走一小段、再折回来）就必然转过头或直接丢线。
+  改成先盲转一段再放手：前段动作大、脱离原方向；后段动作小、由视觉收敛。
 
 方向判据（在横线那一行做全宽扫描，比较交界左右的黑占比）实测：
   右折 L → 左 0.00 / 右 1.00        左折 L → 左 1.00 / 右 0.00
@@ -67,7 +76,17 @@ B. **先测 fps**。这一版是逐行像素扫描，比上一版的 find_blobs 
    如果掉到 10fps 以下，先调 LINE_STEP 2→3，再调 LINE_HALF 40→30。
 C. 架空试跑：手推车看 mx 方向对不对（线在右边应该 mx>0）。
 D. 直角一定先低速试（STM32 的 APP_SPEED_SCALE_PCT 降到 50）。
-   状态机是开环的，CORNER_MAX_MS 之前它不会自己收手。
+   状态机是开环起手的，CORNER_MAX_MS 之前它不会自己收手。
+E. **标定 CORNER_OPEN_MS**（两段式的分界点，默认 400ms 只是起点）：
+   打开 DEBUG_PRINT，跑一次直角，看日志
+       [CORNER] exit=vis dir=1 elapsed=640ms ang=0 rows=30
+   ang 是退出时新线与竖直方向的夹角，所以车实际转过 ≈ 90 − ang；
+   若中途多转了几帧还有额外延迟，用它反算 ω 再取 55~65° 重新折成毫秒。
+   判据：exit=time 说明软转段一直没拿到干净的线，要么 OPEN_MS 太短，
+   要么 CORNER_SOFT_MT 太小（转得慢，卡在横线里出不来）。
+F. 摄像头的安装位置会改变弯道里的表现：它装在车头前 d 厘米处，
+   转弯时摄像头的实际速度是 v 与 ω·d 的矢量和，会先于车头扫过折角。
+   d 越大，「看到折角 → 车头到折角」的车程越短，盲转段就越不能省。
 """
 
 import time
@@ -167,19 +186,34 @@ CORNER_MT = 58                  # 硬转角速度。fwd=87 时 cap=62，58 留 4
 CORNER_FWD = 87                 # 转弯时的前进量。87 是 cap 顶点（=62），不降：
                                 # 零反转下 R = b·fwd/mt，降 fwd 会让 R 变大，越降越转不过来
 CORNER_MIN_MS = 200             # 至少硬转这么久才允许退出。防"刚起步就被一帧旧竖线骗退出"
-CORNER_MAX_MS = 1100            # 超时强制退出 —— 只做「视觉彻底失效」的兜底，
-                                # 必须比「视觉判据最晚成立时刻」更晚，否则会抢跑。
-                                # 实测（假外设跑真 main()）：ω=80°/s 时视觉要到
-                                # ~990ms 才满足 ang<15，所以 800ms 会把没转够的车
-                                # 提前放开（当时日志就是 exit=time ang=27，只转了 63°）。
-                                # 1100ms 让 75~150°/s 全段都由视觉做主：
-                                #   ω= 80 → 视觉 ~990ms，转约 79°
-                                #   ω=100 → 视觉 ~840ms，转约 84°
-                                #   ω=150 → 视觉 ~590ms，转约 88°
-                                # 代价：视觉真的废掉时（画面永远是横线）最坏转
-                                # 1100ms × ω = 88°~165°。那种情况本来就没救。
-                                # 调试打印会打 "[CORNER] exit vis/time ... ang=.."，
-                                # 看到 exit=time 就说明视觉没接上，要查那时 rows 为什么不够。
+CORNER_OPEN_MS = 400            # ① 盲转段的时长。到点就交回闭环，不再一路硬转到底。
+                                # 为什么需要它：摄像头在车头前十几厘米，硬转后半程线
+                                # 早就滑出画面，视觉判据不可能成立 —— 只能等超时，
+                                # 而超时按 90° 标定，台阶形（转 90° 后再折回来）必然转过头。
+                                # 0 = 没有盲转段，全程走「闭环 / 保底」，动作更柔但更慢。
+                                # ⚠️ 400ms 只是起点，必须用日志标定：
+                                #   看 "[CORNER] exit=... elapsed=..ms ang=.."，
+                                #   车实际转过的角度 ≈ 90 - ang（ang 是新线与竖直的夹角），
+                                #   ω = (90 - ang) / elapsed，令 CORNER_OPEN_MS ≈ 目标角 / ω。
+                                #   目标角建议 55~65°：剩下的交给闭环，不要开环吃掉全部 90°。
+CORNER_SOFT_MT = 28             # ② 放手之后「线还不能用」时的保底转向量。
+                                # 什么时候走保底：valid < MIN_ROWS（线出画）或
+                                # hit_cross（看到的还是横线，find_line 已截断，
+                                # rows 只剩折角下方几行，trans/spin 趋近 0，
+                                # control() 会算出 mt=0 —— 车其实还没转够）。
+                                # 28 → R = b·fwd/mt = 87/28 ≈ 3.1b，比盲转的 1.5b 柔一半，
+                                # 但方向不丢。再小（24）就转不完台阶的后半段；
+                                # 再大就失去「放手」的意义了。
+CORNER_MAX_MS = 1400            # 整个直角状态的超时上限（含前面的盲转段）。
+                                # 量级来自物理下限而不是拍脑袋：零反转下 R = b·fwd/mt，
+                                #   mt=58 → R=1.5b，转 90° 弧长 2.36b；
+                                #   mt=28 → R=3.1b，转 90° 弧长 4.86b。
+                                # b=15cm、车速 40cm/s 时分别是 ~0.9s / ~1.8s，
+                                # 所以「盲转 0.4s + 软转 1.0s」转不完 90° 是正常的 ——
+                                # 它本来就不该转满 90°，线一竖直就提前退出了。
+                                # 1400ms 只兜「线一直不给出可用形状」的底。
+                                # ⚠️ 超时退出意味着可能转过头（ω 未知，无法补偿），
+                                # 看到日志里 exit=time 就该查当时 rows/hit_cross 长什么样。
 CORNER_EXIT_ANGLE = 15.0        # 退出判据用「角度」而不是绝对像素差。
                                 # = 线在画面里与竖直方向的夹角 < 15° ⟺ 车已转过 75°。
                                 # ⚠️ 原来是 slope = |rows[0]-rows[-1]| < 8，这个绝对值
@@ -198,7 +232,10 @@ CORNER_EXIT_HOLD = 1            # 连续满足几帧才退出。2 帧 = 125ms，
                                 # 角度判据用的是跨 10+ 行的拟合，不是单点，不会闪。
 CORNER_EXIT_MIN_ROWS = 6        # 至少爬到这么多行才敢用角度判据。valid<6 时跨不到
                                 # 10 行，角度估计的噪声比 15° 本身还大。
-CORNER_COOLDOWN_MS = 600        # 退出后多久不再触发。防残余横带把车转成螺旋
+CORNER_COOLDOWN_MS = 350        # 退出后多久不再触发。防残余横带把车转成螺旋。
+                                # 原 600：台阶形（转90° → 走一小段 → 再折回来）的第二个
+                                # 折角，车程常常短于 600ms，冷却没结束就不触发 → 直冲。
+                                # 350ms 仍然够挡住「同一根横带跨帧重复触发」（那是 1~2 帧）。
 CORNER_DIR_BIAS = 0.30          # 方向判据：左右黑占比之差超过它才认方向。
                                 # 实测 L 形是 0.00 vs 1.00（差 1.0），T 形是 1.00 vs 1.00（差 0）
 CORNER_DIR_MIN_PX = 20          # 交界某一侧的采样区窄于它就不判方向（车贴边时会退化）
@@ -541,14 +578,34 @@ def main():
             state = "N"
 
             if corner_dir != 0:
-                # 开环硬转：不走比例/PID，不受 rows 噪声干扰
-                state = "R" if corner_dir > 0 else "L"
-                if valid:
-                    trans, spin = compute_error(rows)   # 只为调试打印，不参与控制
-                mt = CORNER_MT * corner_dir
-                mx = 0.0
-                fwd = CORNER_FWD
-                mx, mt = shape_out(mx, mt, fwd)
+                el = time.ticks_diff(now_ms, corner_t0)
+                if el < CORNER_OPEN_MS:
+                    # ① 盲转：不走比例/PID，不受 rows 噪声干扰
+                    state = "R" if corner_dir > 0 else "L"
+                    if valid:
+                        trans, spin = compute_error(rows)   # 只为调试打印
+                    mt = CORNER_MT * corner_dir
+                    mx = 0.0
+                    fwd = CORNER_FWD
+                    mx, mt = shape_out(mx, mt, fwd)
+                else:
+                    # ② 放手：交回闭环，按线的实际位置收敛。
+                    #    只有「画面里有一条干净、竖直方向的线」才完全信任 control()；
+                    #    其它两种情况必须保底慢转，否则一放手就直冲：
+                    #      a) valid 太少 —— 线出画了
+                    #      b) hit_cross  —— 看到的还是那根横线，find_line 已被截断，
+                    #                       rows 里只剩折角下方几行，trans/spin 都趋近 0，
+                    #                       control() 会给出 mt=0。此时车其实还没转够。
+                    state = "r" if corner_dir > 0 else "l"
+                    if valid >= MIN_ROWS and not hit_cross:
+                        trans, spin = compute_error(rows)
+                        mx, mt, fwd = control(trans, spin)
+                    else:
+                        trans = spin = 0.0
+                        mx = 0.0
+                        mt = CORNER_SOFT_MT * corner_dir
+                        fwd = CORNER_FWD
+                        mx, mt = shape_out(mx, mt, fwd)
                 uart.write(FRAME_FMT.format(int(mx), int(fwd), int(mt)))
             else:
                 # 三种「不能走」的情形各自处理：
@@ -572,7 +629,7 @@ def main():
             frame += 1
             if DEBUG_PRINT and frame % PRINT_EVERY == 0:
                 # T=底行偏差 S=全行平均 mt/mx 是发出去的值 valid=爬到几行
-                # st: N=正常 R/L=直角硬转 S=停车
+                # st: N=正常 R/L=直角盲转 r/l=直角放手 S=停车
                 print("st={} T={:.0f} S={:.0f} -> mx={:.1f} mt={:.1f} fwd={:.0f} rows={} cross={}".format(
                     state, trans, spin, mx, mt, fwd, valid, 1 if hit_cross else 0))
             if frame % FPS_EVERY == 0:

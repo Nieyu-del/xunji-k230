@@ -60,14 +60,19 @@ THRESH_HI = 78
 THRESH_MIN = 15
 THRESH_STEP = 5                 # 有干扰时每帧最多收紧多少
 THRESH_RECOVER = 3              # 干净时每帧最多放开多少（故意比 STEP 小）
-PIXELS_THRESHOLD = 50
+PIXELS_THRESHOLD = 30            # 一个框至少要有这么多像素才算线。线宽实测约 20px，
+                                 # 所以这个数等于「线在本段里至少要占几行」：50 → 2.5 行，
+                                 # 30 → 1.5 行。㉗ 之前 50 卡在直角横段的像素数边界上
+                                 # （20px × 2~3 行 = 40~60），同一根线一帧过一帧不过，
+                                 # 表现为直角时好时坏。别再往上加。
 X_STRIDE = 5
 Y_STRIDE = 5
 
 # --- 选块 / 剔误选块 ---
 TRACK_JUMP = 45                 # 「跟着上一帧走」的位置窗（px）
 CROSS_RATIO = 2.5               # 框宽超过本帧中位宽 × 它 → 当横线丢掉
-SEG_GAP_MAX = 45               # 相邻两段中心允许的最大跳变（px），超了就是误选块
+SEG_GAP_MAX = 45               # 相邻两段中心允许的最大跳变（px），超了就是误选块。
+                               # 实际判据是 SEG_GAP_MAX × 两段之间跨过的段数（丢了中间段时放大）
 SEG_DROP_MAX = 2                # 一帧最多剔几段，剔多了宁可留着
 
 # --- PID 与速度 ---
@@ -95,10 +100,18 @@ WHEEL_MAX = 150                 # 轮速上限，必须等于 STM32 的 APP_WHEE
 #     35→26.8%   25→22.0%   20→19.6%   15→17.2%   （死区 10% ≈ 1.11V，门限 1.05V）
 
 # --- 弯道增益调度：直道只平移、不转头 ---
-# 判据 |move_turn - move_x|：直道上两者相等 → 差值≈0（且免疫逐段噪声）；
-# 弯道上 move_turn 偏重远段 → 差值大。只缩 mt 不缩 mx：mx 相位 0 直接改横移，
+# 判据 curv = |move_turn| - |move_x|（必须带方向）。直道两者相等 → 0；近段被脏块顶偏时
+# |move_x| > |move_turn| → 负值，同样归零。只缩 mt 不缩 mx：mx 相位 0 直接改横移，
 # mt 要先改车身角、再由 fwd×sinθ 变成位移（相位 -180°），反相通道驱动同一误差就是振荡。
-CURV_REF = 40
+#
+# 两个阈值的物理含义：窗口只有 60 行高，真实弯道在这 60 行里的段差普遍只有 10~20px。
+#   CURV_DEAD = 6    以下当直道/噪声，mt 一律不给（堵住远段偶发扰动放出转头）
+#   CURV_REF  = 16   以上全放（真弯）
+# ㉗ 之前 CURV_REF=40、无死区：段差要 40px 才全放，而 40px 的段差在 60 行窗口里根本
+# 不出现 → 缓中带急的弯只拿到 25~50% 转向（实测 mt 13.7~20.6、R 4~6 倍半轮距），
+# 转不过去就丢线。而丢线那一帧偏偏因为 curv 冲高把 mt 放到 44，于是「偶尔又能过」。
+CURV_REF = 16
+CURV_DEAD = 6.0
 CURV_MIN = 0.0
 
 MIN_VALID = 2                   # 至少几段有效才认为看到线
@@ -121,14 +134,17 @@ SENSOR_ID = 2
 # --- 现象 → 改哪个数 ---
 #  直道一左一右 / 每秒拐一下  → 先看打印 rj：非空就是有误选块（已自动剔，但常剔说明那片地板有固定干扰）
 #                              rj=[] 还摆 → 确认 CURV_MIN=0，别先动 P（P 一动弯道也软）
-#  弯道转不动、贴外侧走        → CURV_REF 调小(40→30) 让增益更早拉满；还不够抬 FWD_MIN(68→75)
-#  弯道半径还不够小            → WHEEL_MIN 再降(25→20，额度 43→48)，但先按上面那张表算占空比
+#  弯道转不动、贴外侧走        → 先确认 CURV_REF=16 已被 curv 超过；还不够就抬 FWD_MIN(80→87)，
+#                              那是额度顶点，cap 55→62（+13%）
+#  弯道半径还不够小            → WHEEL_MIN 再降(25→20，弯道额度 55→60)，但先按上面那张表算占空比
 #  整体太快 / 太慢             → 改 STM32 的 APP_SPEED_SCALE_PCT，别动 FORWARD：
 #                              FORWARD 和转向额度是同一个预算，降它等于一起砍
 #  直道走不直但摆得很慢        → 积分在慢慢攒：PID_X 的 imax 再调小(4→3)，不要只降 P
-#  直角弯拐不过去              → 抬 FWD_MIN(68→76) 换更大额度；抬 WHEEL_MIN 是反方向（额度更小）
+#  直角弯拐不过去              → 抬 FWD_MIN(80→87) 换更大额度；抬 WHEEL_MIN 是反方向（额度更小）。
+#                              零反转的极限是 R=1.14b（内侧轮恰好停住），再小只能让内侧反转
 #  交点乱转 / 十字口冲出去      → CROSS_RATIO 调小(2.5→2.0) 更狠地丢横线
-#  地板反光被当成线            → TRACK_JUMP 调小(45→35)，SEG_GAP_MAX 调小(45→35)
+#  地板反光被当成线            → TRACK_JUMP 调小(45→35)，SEG_GAP_MAX 调小(45→35)，
+#                              或把 PIXELS_THRESHOLD 加回来（30→40，但直角横段会先被切掉）
 
 
 # ============================================================
@@ -235,7 +251,11 @@ def reject_outlier_segments(line_point):
         for i in range(len(ok) - 1):
             a, b = ok[i], ok[i + 1]    # 相邻的两个有效段（中间可能夹着丢段）
             g = abs(v[b] - v[a])
-            if g > SEG_GAP_MAX:
+            # 阈值随「跨过几段」放大：a、b 是相邻的**有效**段，中间可能夹着丢段。
+            # 用固定 45 的话，急弯里只要中间某段丢了，跨过去比较的两段差就被放大成 2~3 倍
+            # （实测 [180,-,115,80,50,25] 的 0↔2 差 65 → 误剔真弯的远段）。
+            # 剔掉真弯的前瞻段 → move_turn 缩水 → 更转不过来 → 更容易丢段，正反馈。
+            if g > SEG_GAP_MAX * (b - a):
                 cnt[a] += 1
                 cnt[b] += 1
                 if g > mgap[a]:
@@ -309,8 +329,9 @@ def control_step(move_x, move_turn, valid, far_err, pid_x, pid_turn):
     # 那时本来就该收手，mc=0 是对的。）
     mc = 1.0
     if valid >= 3:
-        curv = abs(move_turn) - abs(move_x)
-        mc = CURV_MIN + (1.0 - CURV_MIN) * min(1.0, max(0.0, curv) / CURV_REF)
+                curv = abs(move_turn) - abs(move_x)
+                mc = CURV_MIN + (1.0 - CURV_MIN) * min(
+                    1.0, max(0.0, (curv - CURV_DEAD) / (CURV_REF - CURV_DEAD)))
     if mc < 0.1:
         pid_turn.reset_I()
         mt = 0.0

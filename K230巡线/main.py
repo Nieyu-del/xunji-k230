@@ -77,8 +77,9 @@ CMD_MAX = 100                   # 三个数的量程，对应 STM32 的 APP_CMD_
 PID_X = (1.1, 0.15, 0.01, 4)    # 横移环 p,i,d,imax —— Ti=7.3s，只补稳态误差
 PID_T = (1.3, 0.10, 0.015, 8)   # 转头环
 FORWARD = 92                    # 直道基础前进量
-FWD_MIN = 68                    # 弯前最低前进量。它和转向额度强耦合：额度=fwd-WHEEL_MIN
-FWD_K = 0.4                     # 远端每偏 1px 减多少前进量。(92-68)/0.4 = 60px 减到底
+FWD_MIN = 80                    # 弯前最低前进量。零反转下它同时压速度和额度，别往下调：
+                                # 额度 = fwd-WHEEL_MIN，68 时只有 43，80 时 55（更快且更转得动）
+FWD_K = 0.2                     # 远端每偏 1px 减多少前进量。(92-80)/0.2 = 60px 减到底
 MX_MAX = 18                     # 横移上限
 
 # --- 零反转约束（唯一出口 shape_out() 用，改之前先看那个函数的说明）---
@@ -291,18 +292,31 @@ def control_step(move_x, move_turn, valid, far_err, pid_x, pid_turn):
 
     mx 与 mt 并联出（麦轮逆解 fwd ± mx ± mt），没有「先转头再走」的中间态。
     """
-    mx = pid_x.get_pid(move_x, 1)
+    # 线在弯道里「近小远大」：最近段的偏差一定不会超过加权值 move_turn。
+    # 反过来 |move_x| > |move_turn| 只剩一种可能——最近段被单个块（反光/脏块）顶偏了。
+    # 实车 pts=[5,5,5,5,5,30] 会让 move_x=30 而 move_turn=5.8，P 项立刻把 mx 打到 18，
+    # 慢轮掉到 74（45% 占空比），看着就是「一侧轮子停了」。改用平滑值纠偏，冲量就没了。
+    near_dirty = valid >= 3 and abs(move_x) > abs(move_turn)
+
+    mx = pid_x.get_pid(move_turn if near_dirty else move_x, 1)
     mt = pid_turn.get_pid(move_turn, 1)
 
     # 直道只平移不转头。mc 几乎为 0 时把转头环积分清掉：否则 mt 一直被乘成 0，
     # 积分却在背地里攒到 imax，一进弯整股爆出来。
+    # curv 必须带方向：只有「远段比近段偏得多」才是弯。取绝对值的话，近段脏块
+    # 造成的 |move_turn-move_x|=24 会被当成半个弯、把 mt 放出 60%，和 mx 同向叠在
+    # 同一侧 —— 这是「单侧轮子停」的另一半原因。（近大远小只会出现在过冲回收期，
+    # 那时本来就该收手，mc=0 是对的。）
     mc = 1.0
     if valid >= 3:
-        curv = abs(move_turn - move_x)
-        mc = CURV_MIN + (1.0 - CURV_MIN) * min(1.0, curv / CURV_REF)
+        curv = abs(move_turn) - abs(move_x)
+        mc = CURV_MIN + (1.0 - CURV_MIN) * min(1.0, max(0.0, curv) / CURV_REF)
     if mc < 0.1:
         pid_turn.reset_I()
         mt = 0.0
+        # 直道上的 far_err 不是「弯来了」，只是远段的残留噪声。让它参与减速，车就会
+        # 在直道上一阵一阵地掉速（92→68 是 26%）。真弯来时 curv>0 会先放行。
+        far_err = 0.0
     else:
         mt *= mc
 
@@ -426,6 +440,23 @@ def main():
 
             # ---------- 3. 剔误选块 + 算偏差 ----------
             ctrl_point, rejected = reject_outlier_segments(line_point)
+
+            # 最远段孤点：它一个人偏得比紧邻段多一倍以上，而下一段就回到中心 —— 那是脏块不是弯。
+            # 真弯的段间差是渐进的（[120,110,95,70,40,20] 相邻只差 10~30），不会一段之内摔下来。
+            # 必须剔：move_turn 的最远段权重是 0.5（不是 1/32），一个假远点就能把 move_turn
+            # 从 5 抬到 22.5，于是 curv>0 → mt 放出 14、far_err 假大 → fwd 92→84，
+            # 直道上表现为「一侧轮子慢一下再换另一侧」。
+            far_n = -1
+            for n in range(SEG_N):
+                if ctrl_point[n] > NO_LINE:
+                    far_n = n
+                    break
+            if far_n >= 0 and far_n + 1 < SEG_N and ctrl_point[far_n + 1] > NO_LINE:
+                if (abs(ctrl_point[far_n]) > 25
+                        and abs(ctrl_point[far_n]) > 2.0 * abs(ctrl_point[far_n + 1])):
+                    ctrl_point[far_n] = NO_LINE
+                    rejected = rejected + [far_n]
+
             move_x, move_turn, line_none = calc_error(ctrl_point)
             valid = SEG_N - line_none
 

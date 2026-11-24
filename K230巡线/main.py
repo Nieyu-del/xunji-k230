@@ -329,9 +329,9 @@ def control_step(move_x, move_turn, valid, far_err, pid_x, pid_turn):
     # 那时本来就该收手，mc=0 是对的。）
     mc = 1.0
     if valid >= 3:
-                curv = abs(move_turn) - abs(move_x)
-                mc = CURV_MIN + (1.0 - CURV_MIN) * min(
-                    1.0, max(0.0, (curv - CURV_DEAD) / (CURV_REF - CURV_DEAD)))
+        curv = abs(move_turn) - abs(move_x)
+        mc = CURV_MIN + (1.0 - CURV_MIN) * min(
+            1.0, max(0.0, (curv - CURV_DEAD) / (CURV_REF - CURV_DEAD)))
     if mc < 0.1:
         pid_turn.reset_I()
         mt = 0.0

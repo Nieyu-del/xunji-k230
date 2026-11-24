@@ -72,6 +72,7 @@ D. 直角一定先低速试（STM32 的 APP_SPEED_SCALE_PCT 降到 50）。
 
 import time
 import os
+import math
 from media.sensor import *
 from media.display import *
 from media.media import *
@@ -166,19 +167,37 @@ CORNER_MT = 58                  # 硬转角速度。fwd=87 时 cap=62，58 留 4
 CORNER_FWD = 87                 # 转弯时的前进量。87 是 cap 顶点（=62），不降：
                                 # 零反转下 R = b·fwd/mt，降 fwd 会让 R 变大，越降越转不过来
 CORNER_MIN_MS = 200             # 至少硬转这么久才允许退出。防"刚起步就被一帧旧竖线骗退出"
-CORNER_MAX_MS = 1200            # 超时强制退出。按 0.4m/s、R=1.4b(24cm) 估算 90° 约 950ms；
-                                # 转速若更快（麦轮满舵实测可能 150°/s）则 600ms 就够。
-                                # ⚠️ 这是实车第一个要调的旋钮：
-                                #    转过头（拐成掉头）→ 调小；拐不到 90° → 调大
-CORNER_EXIT_SLOPE = 8           # 退出判据：rows[0] 与 rows[-1] 之差小于它 = 线在画面里是竖直的
-                                # = 车身已经和新的一条边平行 = 90° 转完了。
-                                # 45° 时这个差约 58px，80° 时约 10px，8 是"基本对齐"的门槛
-CORNER_EXIT_TRANS = 55          # 退出时底行偏差上限。只做防脏值，不要求居中 ——
-                                # 硬转一个 90° 之后车身通常横向偏出去十几厘米，
-                                # 要求居中会逼着它继续转过 90° 变成掉头。
-                                # 实测方向判据在 valid 小到 3 时仍然正确（左右黑 0.00/1.00），
-                                # 所以这个门限可以放得很宽，真正的判据是 slope
-CORNER_EXIT_HOLD = 2            # 连续满足几帧才退出
+CORNER_MAX_MS = 1100            # 超时强制退出 —— 只做「视觉彻底失效」的兜底，
+                                # 必须比「视觉判据最晚成立时刻」更晚，否则会抢跑。
+                                # 实测（假外设跑真 main()）：ω=80°/s 时视觉要到
+                                # ~990ms 才满足 ang<15，所以 800ms 会把没转够的车
+                                # 提前放开（当时日志就是 exit=time ang=27，只转了 63°）。
+                                # 1100ms 让 75~150°/s 全段都由视觉做主：
+                                #   ω= 80 → 视觉 ~990ms，转约 79°
+                                #   ω=100 → 视觉 ~840ms，转约 84°
+                                #   ω=150 → 视觉 ~590ms，转约 88°
+                                # 代价：视觉真的废掉时（画面永远是横线）最坏转
+                                # 1100ms × ω = 88°~165°。那种情况本来就没救。
+                                # 调试打印会打 "[CORNER] exit vis/time ... ang=.."，
+                                # 看到 exit=time 就说明视觉没接上，要查那时 rows 为什么不够。
+CORNER_EXIT_ANGLE = 15.0        # 退出判据用「角度」而不是绝对像素差。
+                                # = 线在画面里与竖直方向的夹角 < 15° ⟺ 车已转过 75°。
+                                # ⚠️ 原来是 slope = |rows[0]-rows[-1]| < 8，这个绝对值
+                                # 的含义随爬到的行数变：valid=30（跨 58 行）时它等于
+                                # 夹角 7.9° → 必须转到 82° 才成立，加 2 帧判断延迟
+                                # （≈15~20°）必然超过 90°，**实车转过头就是这条**；
+                                # valid=4（跨 6 行）时同一个 8 却等于夹角 53° → 判据恒成立。
+                                # 改成纯角度后两个极端都消失，valid 多少都是同一个门槛。
+CORNER_EXIT_TRANS = 95          # 退出时底行偏差上限（只防脏值，不要求居中）。
+                                # 原来 55 太紧：硬转 90° 是沿 R≈1.5b 的弧走的，
+                                # 转完车身本来就横偏出十几厘米，底行偏差轻易过 55
+                                # → 永远不满足 → 只能等超时 → 转过头。放到 95
+                                # （画面半宽 160 的 60%）只挡"线快出画"的极端脏值。
+CORNER_EXIT_HOLD = 1            # 连续满足几帧才退出。2 帧 = 125ms，ω=100°/s 时
+                                # 多转 12.5°，正好把 90° 顶成 102°。1 帧足够：
+                                # 角度判据用的是跨 10+ 行的拟合，不是单点，不会闪。
+CORNER_EXIT_MIN_ROWS = 6        # 至少爬到这么多行才敢用角度判据。valid<6 时跨不到
+                                # 10 行，角度估计的噪声比 15° 本身还大。
 CORNER_COOLDOWN_MS = 600        # 退出后多久不再触发。防残余横带把车转成螺旋
 CORNER_DIR_BIAS = 0.30          # 方向判据：左右黑占比之差超过它才认方向。
                                 # 实测 L 形是 0.00 vs 1.00（差 1.0），T 形是 1.00 vs 1.00（差 0）
@@ -486,20 +505,33 @@ def main():
                     corner_t0 = now_ms
                     corner_hold = 0
 
-            # 退出：底行重新看到「竖直的」线（车身与新的一条边平行）= 90° 转完了。
+            # 退出：车身转到位 = 画面里那条新边的「倾角」接近竖直。
+            # 用角度而不是绝对像素差，原因见 CORNER_EXIT_ANGLE 的注释
+            # （绝对值在 valid 大时太严、valid 小时太松，两头都错）。
             # 不看"居中"：硬转完通常横向偏出去十几厘米，要求居中会逼它转过头。
             if corner_dir != 0:
                 elapsed = time.ticks_diff(now_ms, corner_t0)
-                if elapsed >= CORNER_MIN_MS and (not hit_cross) and valid >= MIN_ROWS:
+                ang_deg = -1.0          # -1 = 这一帧没测到角度（打印诊断用）
+                if elapsed >= CORNER_MIN_MS and (not hit_cross) and valid >= CORNER_EXIT_MIN_ROWS:
+                    dy = (valid - 1) * LINE_STEP          # 这些行跨越的垂直距离
+                    dx = abs(rows[0] - rows[-1])          # 首尾两行的横向差
+                    ang_deg = math.degrees(math.atan2(dx, dy))   # 0=竖直(到位) 90=水平
                     t_exit, _ = compute_error(rows)
-                    slope = abs(rows[0] - rows[-1]) if valid > 1 else 999.0
-                    if abs(t_exit) < CORNER_EXIT_TRANS and slope < CORNER_EXIT_SLOPE:
+                    if ang_deg < CORNER_EXIT_ANGLE and abs(t_exit) < CORNER_EXIT_TRANS:
                         corner_hold += 1
                     else:
                         corner_hold = 0
                 else:
                     corner_hold = 0
                 if corner_hold >= CORNER_EXIT_HOLD or elapsed >= CORNER_MAX_MS:
+                    # 退出原因决定下一步怎么调：
+                    #   vis  = 视觉判定转到位（正常路径），看 ang 判断有没有转过头
+                    #   time = 视觉一直没给判据（hit_cross 不退 / valid 不够 / 角度不降）
+                    #          → 转弯中看不到新边，只能靠时间兜底
+                    if DEBUG_PRINT:
+                        print("[CORNER] exit={} dir={} elapsed={}ms ang={:.0f} rows={}".format(
+                            "time" if elapsed >= CORNER_MAX_MS else "vis",
+                            corner_dir, elapsed, ang_deg, valid))
                     corner_dir = 0
                     corner_cool_t0 = now_ms
                     corner_hold = 0

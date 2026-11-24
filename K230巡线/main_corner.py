@@ -37,7 +37,11 @@ K230 巡线 · 原帖移植版
 4. DRIFT_HEADING_MIN（默认 0 = 按原帖）。原帖的飘移在「直道平行偏出」时会误反打，
    这个参数是给实车留的出口，不开就等于没加。
 
-【本文件在 main_origin.py 之上只加了一件事：直角状态机】
+【本文件在 main_origin.py 之上加了三件事】
+
+1. 直角状态机（两段式，见下）
+2. 横线复核：fill 达标后再全宽验一次连续黑段，急弯不再被误截断
+3. 失线续跑：valid<MIN_ROWS 时按最后方向降速走一小段，不当场停死
 
 原帖没有直角。通读全文，TOC 只有「找路 / 循路 / 效果视频 / 飘移 / 画面裁切」，
 "直角"、"十字"、"环岛" 一次都没出现 —— 它的赛道是连续弯道。
@@ -54,7 +58,7 @@ K230 巡线 · 原帖移植版
   执行  两段：
         ① 盲转  mt = ±CORNER_MT，持续 CORNER_OPEN_MS —— 先快速离开原方向
         ② 放手  交回闭环。画面里还有线就完全按 spin/trans 走；
-               线彻底出画（valid < MIN_ROWS）才用 CORNER_SOFT_MT 保底慢转
+               线不够用（valid<MIN_ROWS 或还在撞横线）才用 CORNER_SOFT_MT 保底慢转
   退出  底行重新看到"竖直的"线（角度 < CORNER_EXIT_ANGLE）或超时 CORNER_MAX_MS
   冷却  退出后 CORNER_COOLDOWN_MS 内不再触发，防止残余横带把车转成螺旋
 
@@ -69,6 +73,35 @@ K230 巡线 · 原帖移植版
   右折 L → 左 0.00 / 右 1.00        左折 L → 左 1.00 / 右 0.00
   T 形/十字 → 左 1.00 / 右 1.00 → 判不出 → 不进入状态，照原样直行
   左右两侧任一采样区宽度 < 20px（车贴边）→ 也判不出，不冒险
+
+【摄像头前置 d ≈ 15cm：它影响的不是直角，是所有弯】
+
+摄像头在车头前 d 厘米，画面底行 ≈ 车头前 15cm。于是每一个横向量的物理
+含义都整体前移了，逐个说清楚：
+
+  trans（底行偏差）= 车头前 ~15cm 处的偏差，不是车心的偏差。
+    直道平行偏出：线上各点偏差相同，所以 trans 与车心偏差相等，无影响。
+    弯道：车头前方的点已经偏进弯内。拿它直接驱动 mx，车就去追那个点
+          → 提前打方向、走内圈、出弯被甩到外侧（内切）。LEAD_COMP 是折算开关。
+    MAX_TRANS 判「偏离赛道」：弯道里车身与线夹角到 36° 时，即使车心正压线，
+          底行偏差也会超过 60 → 误停车。直角退出后有 CORNER_RELAX_MS 宽限，
+          普通急弯没有，所以跑车时要盯日志里的 T 列。
+
+  spin（全行平均）= 车头前 15~35cm 的平均偏差，比车心航向更"远"。
+    弯道里 spin > trans，mt = K_SPIN·spin 因此偏大 → 容易转过头。这是原帖
+          拿远景做前瞻的本意，不改。
+    spin − trans 的物理含义是「这 20cm 深度上的偏差变化量」，不是严格角度；
+          DRIFT 的 heading 门限用的就是它，别当角度用。
+
+  hit_cross 的触发时刻 = 折角刚进画面底行，此时车头离折角还有 15cm。
+    直角转弯的起点比理想位置早 15cm → 弧线天然切内角。对策就是不追求开环
+          吃满 90°（CORNER_OPEN_MS 只转 55~65°），剩下交给闭环。
+    车越快、摄像头越靠前，CORNER_OPEN_MS 越要往下调，否则同样的毫秒数会
+          转过更大的角度。
+
+  转弯时摄像头的实际速度 = v 与 ω·d 的矢量和。
+    v=40cm/s、ω=100°/s、d=15cm 时合速度 ≈48cm/s、方向偏 33°。这就是
+    「动作幅度一大就丢线」的几何来源，也是 LOST_KEEP_MS 存在的原因。
 
 【上板前必做】
 A. 阈值编辑器量黑线灰度，填 THRESH_HI。78 是别人场地的值。
@@ -87,6 +120,13 @@ E. **标定 CORNER_OPEN_MS**（两段式的分界点，默认 400ms 只是起点
 F. 摄像头的安装位置会改变弯道里的表现：它装在车头前 d 厘米处，
    转弯时摄像头的实际速度是 v 与 ω·d 的矢量和，会先于车头扫过折角。
    d 越大，「看到折角 → 车头到折角」的车程越短，盲转段就越不能省。
+G. **判断要不要开 LEAD_COMP**（默认 0 = 原帖语义）：
+   直道上车居中正常，一进弯就明显贴内线、出弯被甩到外侧 —— 那是内切，改 1.5 再试。
+   它的作用是把 mx 的控制点从「车头前 15cm」拉回「车心」，代价是
+   同样的 trans 会给出更小的 mx（弯道里 trans_c 可能反号，方向是对的）。
+H. 急弯里的额外成本：横线复核只在 fill 达标时才跑，直道/缓弯零成本；
+   急弯每帧多扫 10~20 行，get_pixel 约 2.5×。若 [INFO] 打出的 fps 掉到
+   15 以下，先 WIDE_STRIDE 2→4，再 LINE_STEP 2→3。
 """
 
 import time
@@ -104,9 +144,9 @@ from machine import UART, FPIOA
 # --- 画面几何 ---
 IMG_W = 320
 IMG_H = 240
-WIN_X = 0
 WIN_Y = 180                     # 只看下方 60 行（合原帖「只遍历 60 行」）
-WIN_H = 60
+WIN_H = 60                      # 窗口横向是全宽 0..320，逐行扫描靠 start±LINE_HALF，
+                                # 所以没有 WIN_X 这个参数（旧版留过一个，从没用上，已删）
 MIDPOINT = IMG_W // 2           # 160，原帖的 Col/2
 
 # --- 黑线灰度 ---
@@ -122,14 +162,27 @@ LINE_HALF = 40                  # 每行只在「上一行中点 ±40px」内找
                                 # 线是连续的，相邻行偏移不会超过 40；超了说明是直角，
                                 # 那一行返回 None → 停止爬线（跟原帖 break 同一个效果）。
                                 # 调到 60 更耐偏但更慢；调到 25 更快但急弯会提前断
-CROSS_FILL = 0.85               # 本行「搜索窗口内黑像素占比」超过它就是横线。
-                                # 命中 = 原帖的「中线爬到黑色 → break」：这一行和更远的
-                                # 行全部不算，spin 只用横线之内（下方）的行。
-                                # 为什么不用「黑跨度 > 85px」：_row_center 只在上一行中点
-                                # ±LINE_HALF 内扫，整行横线时量到的跨度上限就是 2×40=80，
-                                # 永远够不到 85 → 判据恒不成立（自检抓到的 bug）。
-                                # 改用占比：真线宽 20px 在 80px 窗口里只占 25%，
-                                # 横线铺满窗口占 100%，余量极大。
+CROSS_FILL = 0.85               # 本行「搜索窗口内黑像素占比」达到它 → 疑似横线。
+                                # ⚠️ 它只能「报警」，不能单独定罪：80px 窗口太窄，
+                                # 线宽 20px 只要斜到 73° 就填满 85%（实测 β=73 → 0.863），
+                                # 而急弯远段本来就是 70~80°。单用它的后果：rows 被截断到
+                                # 只剩下半段 → spin 塌到 10~20 → mt 只有满舵的 1/4，
+                                # 车「转一半不转了」，然后顶着 fwd=90 直冲（因为
+                                # hit_cross 绕过了 MIN_ROWS 的停车判据）。
+                                # 实测 mt 损失：弯道横跨 122px 时 −53%，157px 时 −65%，
+                                # 190px 时 −75%。所以后面还有一道 CROSS_WIDE 复核。
+CROSS_WIDE = 130                # 疑似横线的复核：全宽扫这一行，最长连续黑段 ≥ 它才算
+                                # 真横线。20px 线宽下：
+                                #   β=73° → 68px（弯道远段，不算）
+                                #   β=80° → 115px（还不算）
+                                #   β=84° → 190px（算）
+                                # 真 L 形横带是从交界一直铺到画面边缘，通常 150~250px。
+                                # 代价：横段短于 130px 的直角会漏判（实测 arm=100 漏、
+                                # arm=130 正常）。胶带折出来的横段一般够长。
+                                # ⚠️ 只在 fill 达标时才复核，正常帧零成本；急弯里每帧
+                                # 多扫 10~20 行，get_pixel 约 2.5×，必须重测 fps。
+WIDE_STRIDE = 2                 # 复核扫描步长。2 → 160 次 get_pixel/行。
+                                # 调到 4 可减半，跨度估计误差 ±4px，对 130 的门槛够用。
 
 # --- 原帖三量 → 指令（比例系数按 300:92 折算）---
 # 原帖：translation = 3.1*(raw-100)、spin = 2.6*(raw-100)、straight = 300
@@ -141,6 +194,22 @@ K_TRANS = 0.45                  # 3.1 × 92/300 = 0.95，这里取 0.45。
                                 # 实车若「贴内线不干脆」可加到 0.6，代价是半径变大
 SPIN_DEAD = 3.0                 # 原帖 if(|spin指令|<5) spin=0，折算 ≈1.9px。
                                 # 我们取 3：6 段→30 行的等权平均比原帖 54 行噪声大
+
+# --- 控制点折算（抵消摄像头前置带来的弯道内切）---
+LEAD_COMP = 0.0                 # trans 折算回车心：trans_c = trans - LEAD_COMP*(spin-trans)
+                                # 为什么需要：摄像头装在车头前十几厘米，画面底行 ≈ 车头
+                                # 前 15cm，所以 trans 量的是「车头前方的点」，不是车心。
+                                # 直道平行偏出时各点偏差相同 → 无影响；
+                                # 弯道里车头前方的点已经偏进弯内，追它就会切内道
+                                # （提前打方向、走内圈、出弯被甩到外侧）。
+                                # 量级：LEAD_COMP = L0/L1，
+                                #   L0 = 底行到车心的距离（≈ 摄像头前置 15cm + 底边 5cm ≈ 20cm）
+                                #   L1 = spin 比 trans 多出来的深度（≈ 窗口中心 ≈ 11cm）
+                                #   → 估 1.5~2.0
+                                # 0 = 保持原帖语义（不改现有行为）。
+                                # 怎么判断要不要开：直道上居中正常，一进弯就明显贴内线/
+                                # 提前打方向、出弯又被甩到外侧 —— 那就是内切，调到 1.5 再试。
+                                # ⚠️ 只作用于 mx 和 MAX_TRANS 判据，不作用于 mt。
 
 # --- 飘移（原帖「四、飘移」）---
 DRIFT_ON = True                 # 关掉就退回原帖第一版（贴内线走，不甩尾）
@@ -178,6 +247,27 @@ MAX_TRANS = 60                  # 原帖的「偏离赛道就停车」：moving[
                                 # 换算成偏差就是 |translation| > 60px。
                                 # 这条必须留：底行偏差大到 60px 说明车已经不在线上了，
                                 # 这时候算出来的 spin 全是脏块，继续走就是乱冲。
+                                # ⚠️ 它量的是「车头前 15cm」的偏差，不是车心。弯道里
+                                # 车身与线夹角 36° 时，即使车心正压线，底行偏差也会
+                                # 超过 60 → 误停车。所以直角退出后有 CORNER_RELAX_MS
+                                # 的免判宽限，见下。
+LOST_KEEP_MS = 700              # 线彻底消失（valid<MIN_ROWS）后，按「最后一次的转向」
+                                # 降速续跑多久。为什么不能一丢就停：车停住 → 视野不变 →
+                                # 下一帧还是没线 → 永远停。转弯时线滑出画面是常态，
+                                # 这个死锁会把所有弯都变成「转一半不动」。
+                                # 原帖没这个问题是因为它是差速车，原地能转；
+                                # 我们零反转 + 麦轮，停下就只能等人推。
+                                # 350ms 只能转 ~21°（fwd=62 约 30cm/s、R≈1.9b），
+                                # 常常不够把线扫回画面；700ms 约 45°，多数弯够用。
+                                # 再大就等于「丢线后一直原地绕」，冲到场地外也不停。
+LOST_FWD = 62                   # 续跑时的前进量。必须和 LOST_MT 一起满足零反转：
+                                # fwd=62 → cap = min(62-25, 150-62) = 37，
+                                # 所以 LOST_MT 必须 <= 37，否则会被 shape_out 等比缩掉。
+                                # 62 相对 92 是 67%，一两个车身内能收住。
+LOST_MT = 32                    # 续跑时的转向量（沿用最后一次的符号）。
+                                # 32 → R = 62/32 ≈ 1.9b，比盲转柔、比软转硬。
+                                # 目的不是「转过这个弯」，是「别停在原地，让线重新进画面」。
+                                # 34 也能跑，但 37 的 cap 只留 3 点余量，取 32 稳一点。
 
 # --- 直角状态机（原帖没有，见文件头）---
 CORNER_ON = True                # 关掉 = 退回 main_origin.py 的行为（直角直冲）
@@ -236,6 +326,13 @@ CORNER_COOLDOWN_MS = 350        # 退出后多久不再触发。防残余横带�
                                 # 原 600：台阶形（转90° → 走一小段 → 再折回来）的第二个
                                 # 折角，车程常常短于 600ms，冷却没结束就不触发 → 直冲。
                                 # 350ms 仍然够挡住「同一根横带跨帧重复触发」（那是 1~2 帧）。
+CORNER_RELAX_MS = 400           # 直角退出后的「免停车宽限」。
+                                # 退出判据允许 |trans| 到 CORNER_EXIT_TRANS(95)，但正常
+                                # 分支的停车线是 MAX_TRANS(60)。不宽限的话，拐完那一帧
+                                # 立刻 M0,0,0 —— 这是上一版真实存在的隐藏冲突，表现就是
+                                # 「直角能转，转完停死」。
+                                # 400ms 内不检查 MAX_TRANS，让车带着残余横偏继续走，
+                                # 靠 control() 的 mx 把它拉回来；超时后恢复原判据。
 CORNER_DIR_BIAS = 0.30          # 方向判据：左右黑占比之差超过它才认方向。
                                 # 实测 L 形是 0.00 vs 1.00（差 1.0），T 形是 1.00 vs 1.00（差 0）
 CORNER_DIR_MIN_PX = 20          # 交界某一侧的采样区窄于它就不判方向（车贴边时会退化）
@@ -245,14 +342,16 @@ CORNER_TRIGGER_ROWS = 3         # 横线下方至少还剩这么多行才允许�
                                 # 实测 valid=3 时方向判据仍然准（0.00 vs 1.00），
                                 # 再少（0~2 行）就可能是车已经骑在胶带上了，那时左右
                                 # 都是黑的、判不出方向 → 不进入，停车（安全但不优雅）
-DRIFT_HEADING_MIN = 0.0         # 飘移的「航向门限」：|spin - translation| 小于它就不飘。
-                                # 0.0 = 严格按原帖（只看 |mt|）。
-                                # ⚠️ 原帖的已知缺陷（已实测确认）：车在直道上平行偏出
-                                # 60px 时，translation 和 spin 都是 60 → |mt|=42>20
-                                # → 触发反打 → mx=-19.5 往左，而车需要往右
-                                # → 越偏越远。设成 8~12 可以挡住这种误触发
-                                #（真弯的 spin - translation 一般 >15），代价是极缓的
-                                # 弯不飘。先跑 0.0，真出现「直道跑偏反而偏出去」再改 10。
+DRIFT_HEADING_MIN = 8.0         # 飘移的「航向门限」：|spin - translation| 小于它就不飘。
+                                # 0.0 = 严格按原帖（只看 |mt|），但原帖这条在单线巡线
+                                # 上是**确定会误触发**的：车在直道上平行偏出 60px 时，
+                                # translation 和 spin 都是 60（线上各点偏差相同）
+                                # → |mt|=48>20 → 反打 mx=-22 往左，而车需要往右
+                                # → 越偏越远 → 底行偏差冲到 MAX_TRANS → 停车。
+                                # 这和「转一半停死」是同一个表象，容易被误判成转弯问题。
+                                # 8 的量级：直道平行偏出 heading=0（不飘）；
+                                # 真弯 b=40、k=0.03 时 heading≈25~40（照飘）。
+                                # 极缓的弯（heading<8）会不飘，那本来也不需要飘。
 
 # --- UART2 → STM32F103 ---
 UART_TX_PIN = 11
@@ -347,6 +446,33 @@ def _row_center(img, y, start):
     return (left + right) // 2 - MIDPOINT, float(cnt) / (hi - lo)
 
 
+def _row_wide(img, y, stride=None):
+    """全宽扫一行，返回 (最长连续黑段长度, 该段中点相对画面中心的偏移)。
+
+    只用来复核「fill 达标的那一行到底是真横线，还是斜得厉害的弯道远段」。
+    真横线的黑带从交界一路铺到画面边缘（150~250px）；
+    弯道远段再斜也只是线宽 20px 的水平截距 20/cosθ —— 到 84° 才 190px。
+
+    用「连续」而不是「总黑像素数」：后者在两条线同时出现在一行时会虚高。
+    """
+    if stride is None:
+        stride = WIDE_STRIDE
+    best = 0
+    best_c = 0
+    left = -1
+    for x in range(0, IMG_W, stride):
+        if img.get_pixel(x, y) <= THRESH_HI:
+            if left < 0:
+                left = x
+            run = x - left + stride
+            if run > best:
+                best = run
+                best_c = (left + x) // 2 - MIDPOINT
+        else:
+            left = -1
+    return best, best_c
+
+
 def find_line(img):
     """从窗口最底行往上逐行爬。返回 (rows, hit_cross, cross_y, junction_x)。
 
@@ -356,10 +482,12 @@ def find_line(img):
     cross_y / junction_x 只在 hit_cross 为真时有意义：横线所在的那一行，
     以及进入横线前最后一行的中线绝对 x（= 竖线与横线的交界）。
 
-    横线处理严格对应原帖的 `if img[中线]==black: break`：
-    一旦某行的黑色占比超过 CROSS_FILL，这一行以及它之上（更远）的所有行
-    全部不算。spin 只用横线之内（下方）的行算 —— 跟原帖「爬到一个地方就
-    不爬了，用已经爬到的那些行」是同一个语义。
+    横线处理对应原帖的 `if img[中线]==black: break`，但多了一道复核：
+    某行 fill 达标只说明「这个 80px 窗口被填满了」，不等于「线真的横过来」——
+    线宽 20px 斜到 73° 就能填满。所以要再用 _row_wide 全宽扫一次：
+      连续黑段 >= CROSS_WIDE → 真横线，这一行和更远的行全部不算；
+      否则                  → 弯道远段，用全宽中点继续往上爬。
+    漏掉这道复核的后果是急弯里 spin 被截断到只剩近段，mt 掉到满舵的 1/4。
     """
     rows = []
     y = WIN_Y + WIN_H - 1          # 239，窗口最底行
@@ -375,8 +503,11 @@ def find_line(img):
         if c is None:
             break                  # 这一行没线，更远的也不爬了
         if fill >= CROSS_FILL:
-            hit_cross = True       # 横线 → 原帖的 break
-            return rows, True, y, start
+            span, wc = _row_wide(img, y)
+            if span >= CROSS_WIDE:
+                hit_cross = True   # 真横线 → 原帖的 break
+                return rows, True, y, start
+            c = wc                 # 只是斜：换成全宽中点，继续爬
         rows.append(c)
         start = c + MIDPOINT       # 下一行以上一行的中点为起点（转回绝对坐标）
         y -= LINE_STEP
@@ -437,9 +568,19 @@ def compute_error(rows):
 
     注意 spin 包含底行（原帖 range(Row,65,-1) 是从 Row 开始的），
     底行在 30 行里只占 1/30，影响可忽略，但保持与原文一致。
+
+    ⚠️ 这两个量的物理含义都带着摄像头的安装位置：
+      trans = 车头前 ~15cm（画面底行）处的横向偏差
+      spin  = 车头前 ~15~35cm（整个窗口）的平均偏差
+    所以它们不是「车心」的偏差。直道上平行偏出时三者相同，没有区别；
+    弯道上车头前方的点已经偏进弯内，直接拿 trans 去驱动 mx 就会切内道。
+    LEAD_COMP 就是做这个折算的（默认 0 = 不折算，保持原帖语义）。
     """
     trans = rows[0]
     spin = float(sum(rows)) / len(rows)
+    if LEAD_COMP:
+        # 沿「trans → spin」这条梯度把控制点从底行拉回车心
+        trans = trans - LEAD_COMP * (spin - trans)
     return trans, spin
 
 
@@ -516,11 +657,21 @@ def main():
     corner_t0 = 0                   # 进入状态的时刻
     corner_hold = 0                 # 退出判据连续满足了几帧
     corner_cool_t0 = -CORNER_COOLDOWN_MS - 1   # 上次退出的时刻（冷却用）
+    corner_relax_t0 = -CORNER_RELAX_MS - 1     # 上次退出的时刻（免停车宽限用）
+
+    # 失线续跑的状态（valid==0 时的死锁解，见 LOST_KEEP_MS）
+    lost_t0 = -LOST_KEEP_MS - 1     # 最后一次「有线并且发出了非零转向」的时刻
+    last_mt = 0.0                   # 最后一次的转向指令，续跑沿用它的符号
 
     print("[INFO] 原帖移植版 | {}x{} | 窗口 y={}..{} | 爬 {} 行/步长 {} | THRESH<={}".format(
         IMG_W, IMG_H, WIN_Y, WIN_Y + WIN_H, LINE_ROWS, LINE_STEP, THRESH_HI))
     print("[INFO] K_SPIN={} K_TRANS={} 飘移={} (进来 {} / 反打 {}·T+{}·S)".format(
         K_SPIN, K_TRANS, DRIFT_ON, DRIFT_ENTER, DRIFT_K_TRANS, DRIFT_K_SPIN))
+    print("[INFO] 直角: 盲转 {}ms(mt={}) -> 软转 mt={} 上限 {}ms | 冷却 {}ms 免停 {}ms".format(
+        CORNER_OPEN_MS, CORNER_MT, CORNER_SOFT_MT, CORNER_MAX_MS,
+        CORNER_COOLDOWN_MS, CORNER_RELAX_MS))
+    print("[INFO] 横线: fill>={} 且 全宽连续段>={}px | 失线续跑 {}ms fwd={} mt={} | LEAD_COMP={}".format(
+        CROSS_FILL, CROSS_WIDE, LOST_KEEP_MS, LOST_FWD, LOST_MT, LEAD_COMP))
 
     try:
         while True:
@@ -571,6 +722,7 @@ def main():
                             corner_dir, elapsed, ang_deg, valid))
                     corner_dir = 0
                     corner_cool_t0 = now_ms
+                    corner_relax_t0 = now_ms     # 给 MAX_TRANS 一个免判窗口
                     corner_hold = 0
 
             trans = spin = 0.0
@@ -607,29 +759,57 @@ def main():
                         fwd = CORNER_FWD
                         mx, mt = shape_out(mx, mt, fwd)
                 uart.write(FRAME_FMT.format(int(mx), int(fwd), int(mt)))
+                # 注意这里不看 valid：直角软转时画面里常常一行线都没有，
+                # 但 mt 仍然是有方向的。lost_t0 记的是「最后一次有方向的时刻」，
+                # 不是「最后一次看到线的时刻」—— 写成后者的话，直角一丢线
+                # lost_t0 就冻在转弯开始前，退出后续跑条件永远不成立。
+                if abs(mt) > 1.0:
+                    lost_t0 = now_ms
+                    last_mt = mt
             else:
                 # 三种「不能走」的情形各自处理：
-                #   ① rows 为空 —— 底行就没线（车真的偏出去了 / 整幅全黑）→ 停
-                #   ② rows 太少且不是因为横线 —— 线丢了 → 停
+                #   ① rows 为空 —— 底行就没线（车真的偏出去了 / 整幅全黑）
+                #   ② rows 太少且不是因为横线 —— 线丢了
                 #   ③ rows 太少但是撞横线停的 —— 车已经进路口，必须继续走（原帖不停车）
                 # ②③ 必须分开：合并就会退化成「直角处一撞横线就停死」的死锁。
                 stop = (valid == 0) or (valid < MIN_ROWS and not hit_cross)
                 if not stop:
                     trans, spin = compute_error(rows)
                     # ④ 原帖的「偏离赛道」判据：底行偏差超过 MAX_TRANS 就 McNamm_Set(0,0,0)
-                    if abs(trans) > MAX_TRANS:
+                    #    刚退出直角的那 CORNER_RELAX_MS 内不判 —— 转弯必然横偏，
+                    #    不宽限就会「拐完立刻停死」（见 CORNER_RELAX_MS 的注释）。
+                    if (abs(trans) > MAX_TRANS
+                            and time.ticks_diff(now_ms, corner_relax_t0) > CORNER_RELAX_MS):
                         stop = True
                 if stop:
-                    state = "S"
-                    uart.write(FRAME_FMT.format(0, 0, 0))
+                    # ⑤ 死锁解：车停住 → 视野不变 → 下一帧还是没线 → 永远停。
+                    #    所以只要「上一次确实在转」，就按那个方向降速续跑一小段，
+                    #    让车自己把线重新扫进画面。
+                    #    只有「看不到线」才续跑。|trans|>MAX_TRANS 那种是明确
+                    #    偏出去了，这时候续跑一个陈旧的转向只会偏得更远，必须停。
+                    lost_line = (valid < MIN_ROWS)
+                    if (lost_line and abs(last_mt) > 1.0
+                            and time.ticks_diff(now_ms, lost_t0) <= LOST_KEEP_MS):
+                        state = "L"
+                        mx = 0.0
+                        mt = LOST_MT * (1.0 if last_mt > 0 else -1.0)
+                        fwd = LOST_FWD
+                        mx, mt = shape_out(mx, mt, fwd)
+                    else:
+                        state = "S"
+                        mx = mt = fwd = 0.0
+                    uart.write(FRAME_FMT.format(int(mx), int(fwd), int(mt)))
                 else:
                     mx, mt, fwd = control(trans, spin)
                     uart.write(FRAME_FMT.format(int(mx), int(fwd), int(mt)))
+                    if abs(mt) > 1.0:
+                        lost_t0 = now_ms
+                        last_mt = mt
 
             frame += 1
             if DEBUG_PRINT and frame % PRINT_EVERY == 0:
                 # T=底行偏差 S=全行平均 mt/mx 是发出去的值 valid=爬到几行
-                # st: N=正常 R/L=直角盲转 r/l=直角放手 S=停车
+                # st: N=正常 R/L=直角盲转 r/l=直角放手 L=失线续跑 S=停车
                 print("st={} T={:.0f} S={:.0f} -> mx={:.1f} mt={:.1f} fwd={:.0f} rows={} cross={}".format(
                     state, trans, spin, mx, mt, fwd, valid, 1 if hit_cross else 0))
             if frame % FPS_EVERY == 0:

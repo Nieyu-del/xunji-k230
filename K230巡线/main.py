@@ -70,7 +70,13 @@ Y_STRIDE = 5
 
 # --- 选块 / 剔误选块 ---
 TRACK_JUMP = 45                 # 「跟着上一帧走」的位置窗（px）
-CROSS_RATIO = 2.5               # 框宽超过本帧中位宽 × 它 → 当横线丢掉
+CROSS_RATIO = 2.5               # 框宽超过本帧中位宽 × 它 → 当横线丢掉。
+                                # 只在「竖直线占多数」时有效：六段全是横线时中位数就是横线宽，
+                                # 判据恒不成立，直角处正是这种情况 → 所以下面还要加宽高比判据
+CROSS_WH = 4.0                  # 框宽 > 4×框高，且宽 > CROSS_W_MIN → 是横线，丢掉。
+CROSS_W_MIN = 25                # 线宽实测 20px、一段 10 行，所以真线 w/h≈2.0，45° 斜线≈3.0；
+                                # 横线 w/h ≥ 8。取 4.0 留足余量，CROSS_W_MIN=2.5×段高
+                                # 挡住「线头只在段里露 3 行」（w=20、h=3，w/h=6.7）被误判成横线
 SEG_GAP_MAX = 45               # 相邻两段中心允许的最大跳变（px），超了就是误选块。
                                # 实际判据是 SEG_GAP_MAX × 两段之间跨过的段数（丢了中间段时放大）
 SEG_DROP_MAX = 2                # 一帧最多剔几段，剔多了宁可留着
@@ -114,6 +120,12 @@ CURV_REF = 16
 CURV_DEAD = 6.0
 CURV_MIN = 0.0
 
+# 段数低于它就不许按直道处理。真直道的线是竖直的、每段占满 10 行，一定 6 段全可见；
+# 丢两段说明正处在拐角/横线区/脏地板。那时 curv 小只代表「测不到弯」，不代表「没有弯」：
+# 直角处新方向的横线顶掉近段之后，curv 掉进死区 → mt=0 且 far_err 被清零 → fwd 回 92，
+# 车不转身、满速横着冲出去。宁可丢段时保留转向 + 减速。
+STRAIGHT_VALID = 5              # 6 段里最多丢 1 段
+
 MIN_VALID = 2                   # 至少几段有效才认为看到线
 CAM_LOCK = True                 # 锁定曝光/增益：跑车途中自动曝光一变，黑线灰度就漂
 
@@ -142,6 +154,9 @@ SENSOR_ID = 2
 #  直道走不直但摆得很慢        → 积分在慢慢攒：PID_X 的 imax 再调小(4→3)，不要只降 P
 #  直角弯拐不过去              → 抬 FWD_MIN(80→87) 换更大额度；抬 WHEEL_MIN 是反方向（额度更小）。
 #                              零反转的极限是 R=1.14b（内侧轮恰好停住），再小只能让内侧反转
+#  直角处拐一点后满速冲出去    → 横线被当成线了。开 DEBUG_WIDTH 看 picked 宽度：
+#                              若某些段是 100+ 而线宽只有 20，就把 CROSS_WH 调小(4.0→3.5)
+#                              更狠地丢横线；同时确认 STRAIGHT_VALID=5（丢段时不许当直道）
 #  交点乱转 / 十字口冲出去      → CROSS_RATIO 调小(2.5→2.0) 更狠地丢横线
 #  地板反光被当成线            → TRACK_JUMP 调小(45→35)，SEG_GAP_MAX 调小(45→35)，
 #                              或把 PIXELS_THRESHOLD 加回来（30→40，但直角横段会先被切掉）
@@ -327,8 +342,12 @@ def control_step(move_x, move_turn, valid, far_err, pid_x, pid_turn):
     # 造成的 |move_turn-move_x|=24 会被当成半个弯、把 mt 放出 60%，和 mx 同向叠在
     # 同一侧 —— 这是「单侧轮子停」的另一半原因。（近大远小只会出现在过冲回收期，
     # 那时本来就该收手，mc=0 是对的。）
+    #
+    # 判定的前提是「段数齐」：curv 小只有在 5 段以上可靠时才能读成「直道」。
+    # 段数不足时 curv 小是测不到弯，不是没有弯 —— 直角处横线顶掉近段就是这个样子，
+    # 判成直道就会 mt=0 + fwd=92 满速冲出去。
     mc = 1.0
-    if valid >= 3:
+    if valid >= STRAIGHT_VALID:
         curv = abs(move_turn) - abs(move_x)
         mc = CURV_MIN + (1.0 - CURV_MIN) * min(
             1.0, max(0.0, (curv - CURV_DEAD) / (CURV_REF - CURV_DEAD)))
@@ -337,6 +356,7 @@ def control_step(move_x, move_turn, valid, far_err, pid_x, pid_turn):
         mt = 0.0
         # 直道上的 far_err 不是「弯来了」，只是远段的残留噪声。让它参与减速，车就会
         # 在直道上一阵一阵地掉速（92→68 是 26%）。真弯来时 curv>0 会先放行。
+        # 同样只在段数齐时才清：丢段时保留减速，别在拐角里偷偷加回 12 点占空比。
         far_err = 0.0
     else:
         mt *= mc
@@ -444,12 +464,18 @@ def main():
                     pick = min(items, key=lambda c: c[1])   # 该段第一帧，只能挑最窄
                 else:
                     pick = items[0]
-                # 相对中位数特别宽，或横向几乎铺满整个窗口 → 是横线，不参与算偏差。
-                # 后者兜住「全帧都是相似宽横线」时中位数判据失效的情况。
+                # 横线不参与算偏差，三条判据任一命中就丢：
+                #   ① 比本帧中位宽宽太多 —— 竖直线占多数时最灵
+                #   ② 左右都顶到窗口边 —— 兜住「全帧都是相似宽横线」时①失效
+                #   ③ 宽高比 —— 兜住「全帧都是横线」且横线没铺满全宽（直角处的实际形态）。
+                #      横线在一段里的 blob 中心只是覆盖范围的中点，与车的位置无关，
+                #      但它拿到的是「远段 1/2 + 1/4」权重，会把 curv 拉负 → 转头被关断。
                 rect = pick[3]
                 if ((median_w > 0 and pick[1] > CROSS_RATIO * median_w)
                         or (rect[0] <= WIN_X + 2
-                            and rect[0] + rect[2] >= WIN_X + WIN_W - 2)):
+                            and rect[0] + rect[2] >= WIN_X + WIN_W - 2)
+                        or (rect[3] > 0 and pick[1] > CROSS_WH * rect[3]
+                            and pick[1] > CROSS_W_MIN)):
                     line_area[n] = None
                     line_point[n] = NO_LINE
                     continue        # 不清 last_pick_xy：线回来时第一帧就能锁定

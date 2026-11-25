@@ -16,7 +16,7 @@ K230 巡线 · 原帖移植版
   straight = 300 - 1.4|S| - 0.7|T|         →  fwd = FORWARD - K_FWD_MT*|mt|
   if(|spin|<5) spin=0                      →  SPIN_DEAD
   if(spin>20)  T = -1.5|T| - 0.9|S|        →  DRIFT：mx 反打（往弯外甩）
-  translation 超出 40..160 → 停车            →  |T| > MAX_TRANS 时停车
+  translation 超出 40..160 → 停车            →  【已删除，理由见 MAX_TRANS 处】
   没有线 → McNamm_Set(0,0,0)                →  没有底行 / 行数不够 → 停车
 
 【与上一版 main.py 的根本区别】
@@ -83,9 +83,10 @@ K230 巡线 · 原帖移植版
     直道平行偏出：线上各点偏差相同，所以 trans 与车心偏差相等，无影响。
     弯道：车头前方的点已经偏进弯内。拿它直接驱动 mx，车就去追那个点
           → 提前打方向、走内圈、出弯被甩到外侧（内切）。LEAD_COMP 是折算开关。
-    MAX_TRANS 判「偏离赛道」：弯道里车身与线夹角到 36° 时，即使车心正压线，
-          底行偏差也会超过 60 → 误停车。直角退出后有 CORNER_RELAX_MS 宽限，
-          普通急弯没有，所以跑车时要盯日志里的 T 列。
+    【MAX_TRANS 已删除】原帖那条判的是「舵机 PWM 打到底」，换成像素偏差后
+          语义就不成立了（误差大 ≠ 控制量饱和）。实测：底行偏到 160px 线中点
+          才贴到画面边缘，而它在 61px 就停车。更要命的是停车 → 画面冻结 →
+          永远起不来。详见常量区 MAX_TRANS 处。
 
   spin（全行平均）= 车头前 15~35cm 的平均偏差，比车心航向更"远"。
     弯道里 spin > trans，mt = K_SPIN·spin 因此偏大 → 容易转过头。这是原帖
@@ -209,7 +210,7 @@ LEAD_COMP = 0.0                 # trans 折算回车心：trans_c = trans - LEAD
                                 # 0 = 保持原帖语义（不改现有行为）。
                                 # 怎么判断要不要开：直道上居中正常，一进弯就明显贴内线/
                                 # 提前打方向、出弯又被甩到外侧 —— 那就是内切，调到 1.5 再试。
-                                # ⚠️ 只作用于 mx 和 MAX_TRANS 判据，不作用于 mt。
+                                # ⚠️ 只作用于 mx，不作用于 mt。
 
 # --- 飘移（原帖「四、飘移」）---
 DRIFT_ON = True                 # 关掉就退回原帖第一版（贴内线走，不甩尾）
@@ -239,18 +240,22 @@ CMD_MAX = 100                   # 协议量程，对应 STM32 的 APP_CMD_MAX
 
 # --- 停车判据（原帖：translation 超出 40..160 就 McNamm_Set(0,0,0)）---
 MIN_ROWS = 4                    # 正常爬线时至少要爬到几行，低于它算「线丢了」。
-                                # 30 行的 13%。原帖没有这个门限（它底行一定有值，
-                                # 停车判据是偏差 >60px），我们加它是为了挡住「只爬到
-                                # 1~2 行、全是大噪声却照样满舵」。
+                                # 30 行的 13%。原帖没有这个门限（它底行一定有值），
+                                # 我们加它是为了挡住「只爬到 1~2 行、全是大噪声却照样满舵」。
                                 # 注意：因撞横线而停（hit_cross）不走这条，见主循环。
-MAX_TRANS = 60                  # 原帖的「偏离赛道就停车」：moving[2]>=160 或 <=40，
-                                # 换算成偏差就是 |translation| > 60px。
-                                # 这条必须留：底行偏差大到 60px 说明车已经不在线上了，
-                                # 这时候算出来的 spin 全是脏块，继续走就是乱冲。
-                                # ⚠️ 它量的是「车头前 15cm」的偏差，不是车心。弯道里
-                                # 车身与线夹角 36° 时，即使车心正压线，底行偏差也会
-                                # 超过 60 → 误停车。所以直角退出后有 CORNER_RELAX_MS
-                                # 的免判宽限，见下。
+# 【已删除】MAX_TRANS = 60
+# 原帖 `moving[2]>=160 or <=40 → 停车` 判的是**舵机 PWM 打到底**（40~160 是舵机
+# 行程，中心 100），语义是「没有纠偏余量了，再走只会更偏」。搬过来时被换成了
+# 「|translation| > 60px」，这两个不是一回事：
+#   · 实测 trans=140 时 mt 只有 50.8，而 cap=62 —— 控制量还剩 18% 余量，没饱和；
+#   · 实测底行偏差要到 160px，线中点才贴到画面边缘；60px 只占画面宽 18.75%，
+#     线在 69% 的位置、valid=30、_find_seed 照常找得到种子；
+#   · 所以它在自己的设计场景（线快出画）里一次都没触发过，只在弯道里误伤 ——
+#     直道 trans 到不了 60，弯道里车身滞后会一路爬上去。
+# 最致命的是：停车在我们车上是**死锁**。舵机车停下是终态，人是可以推的；我们是
+# 增量控制，停车 → 车不动 → 画面不变 → 下一帧 trans 还是那个值 → 永远停。
+# 连跑 12 帧模拟全是 S，没有任何自救出口。
+# 「线真的没了」已由 valid==0 和 valid<MIN_ROWS 两条覆盖，不需要第三道保护。
 LOST_KEEP_MS = 700              # 线彻底消失（valid<MIN_ROWS）后，按「最后一次的转向」
                                 # 降速续跑多久。为什么不能一丢就停：车停住 → 视野不变 →
                                 # 下一帧还是没线 → 永远停。转弯时线滑出画面是常态，
@@ -326,13 +331,12 @@ CORNER_COOLDOWN_MS = 350        # 退出后多久不再触发。防残余横带�
                                 # 原 600：台阶形（转90° → 走一小段 → 再折回来）的第二个
                                 # 折角，车程常常短于 600ms，冷却没结束就不触发 → 直冲。
                                 # 350ms 仍然够挡住「同一根横带跨帧重复触发」（那是 1~2 帧）。
-CORNER_RELAX_MS = 400           # 直角退出后的「免停车宽限」。
-                                # 退出判据允许 |trans| 到 CORNER_EXIT_TRANS(95)，但正常
-                                # 分支的停车线是 MAX_TRANS(60)。不宽限的话，拐完那一帧
-                                # 立刻 M0,0,0 —— 这是上一版真实存在的隐藏冲突，表现就是
-                                # 「直角能转，转完停死」。
-                                # 400ms 内不检查 MAX_TRANS，让车带着残余横偏继续走，
-                                # 靠 control() 的 mx 把它拉回来；超时后恢复原判据。
+# 【已删除】CORNER_RELAX_MS = 400
+# 它存在的唯一理由就是给 MAX_TRANS(60) 开免判窗口：直角退出判据允许
+# |trans| 到 CORNER_EXIT_TRANS(95)，而 MAX_TRANS 在 60 就停，所以拐完那一帧
+# 立刻 M0,0,0。MAX_TRANS 删掉后这个矛盾从根上消失，定时器也没有意义了。
+# 顺带纠正上一版的判断：当时把 400ms 宽限当成「修好了拐完立刻停」，其实只是
+# 把停车推迟 400ms —— 自检日志「第 27 帧（1080ms）才停」正是它一到期就停的证据。
 CORNER_DIR_BIAS = 0.30          # 方向判据：左右黑占比之差超过它才认方向。
                                 # 实测 L 形是 0.00 vs 1.00（差 1.0），T 形是 1.00 vs 1.00（差 0）
 CORNER_DIR_MIN_PX = 20          # 交界某一侧的采样区窄于它就不判方向（车贴边时会退化）
@@ -347,7 +351,7 @@ DRIFT_HEADING_MIN = 8.0         # 飘移的「航向门限」：|spin - translat
                                 # 上是**确定会误触发**的：车在直道上平行偏出 60px 时，
                                 # translation 和 spin 都是 60（线上各点偏差相同）
                                 # → |mt|=48>20 → 反打 mx=-22 往左，而车需要往右
-                                # → 越偏越远 → 底行偏差冲到 MAX_TRANS → 停车。
+                                # → 越偏越远，一路偏到线出画（valid=0）才被拦下。
                                 # 这和「转一半停死」是同一个表象，容易被误判成转弯问题。
                                 # 8 的量级：直道平行偏出 heading=0（不飘）；
                                 # 真弯 b=40、k=0.03 时 heading≈25~40（照飘）。
@@ -657,7 +661,6 @@ def main():
     corner_t0 = 0                   # 进入状态的时刻
     corner_hold = 0                 # 退出判据连续满足了几帧
     corner_cool_t0 = -CORNER_COOLDOWN_MS - 1   # 上次退出的时刻（冷却用）
-    corner_relax_t0 = -CORNER_RELAX_MS - 1     # 上次退出的时刻（免停车宽限用）
 
     # 失线续跑的状态（valid==0 时的死锁解，见 LOST_KEEP_MS）
     lost_t0 = -LOST_KEEP_MS - 1     # 最后一次「有线并且发出了非零转向」的时刻
@@ -667,9 +670,9 @@ def main():
         IMG_W, IMG_H, WIN_Y, WIN_Y + WIN_H, LINE_ROWS, LINE_STEP, THRESH_HI))
     print("[INFO] K_SPIN={} K_TRANS={} 飘移={} (进来 {} / 反打 {}·T+{}·S)".format(
         K_SPIN, K_TRANS, DRIFT_ON, DRIFT_ENTER, DRIFT_K_TRANS, DRIFT_K_SPIN))
-    print("[INFO] 直角: 盲转 {}ms(mt={}) -> 软转 mt={} 上限 {}ms | 冷却 {}ms 免停 {}ms".format(
+    print("[INFO] 直角: 盲转 {}ms(mt={}) -> 软转 mt={} 上限 {}ms | 冷却 {}ms".format(
         CORNER_OPEN_MS, CORNER_MT, CORNER_SOFT_MT, CORNER_MAX_MS,
-        CORNER_COOLDOWN_MS, CORNER_RELAX_MS))
+        CORNER_COOLDOWN_MS))
     print("[INFO] 横线: fill>={} 且 全宽连续段>={}px | 失线续跑 {}ms fwd={} mt={} | LEAD_COMP={}".format(
         CROSS_FILL, CROSS_WIDE, LOST_KEEP_MS, LOST_FWD, LOST_MT, LEAD_COMP))
 
@@ -722,7 +725,6 @@ def main():
                             corner_dir, elapsed, ang_deg, valid))
                     corner_dir = 0
                     corner_cool_t0 = now_ms
-                    corner_relax_t0 = now_ms     # 给 MAX_TRANS 一个免判窗口
                     corner_hold = 0
 
             trans = spin = 0.0
@@ -772,21 +774,18 @@ def main():
                 #   ② rows 太少且不是因为横线 —— 线丢了
                 #   ③ rows 太少但是撞横线停的 —— 车已经进路口，必须继续走（原帖不停车）
                 # ②③ 必须分开：合并就会退化成「直角处一撞横线就停死」的死锁。
+                # 停车现在只剩两条原因：线完全没了（valid==0）、线太少
+                # （valid<MIN_ROWS 且没撞横线）。原来还有第三条「底行偏差
+                # > MAX_TRANS」，已删除 —— 它量的是误差不是控制量饱和，而且
+                # 停车即死锁。理由写在常量区「已删除 MAX_TRANS」那段。
                 stop = (valid == 0) or (valid < MIN_ROWS and not hit_cross)
                 if not stop:
-                    trans, spin = compute_error(rows)
-                    # ④ 原帖的「偏离赛道」判据：底行偏差超过 MAX_TRANS 就 McNamm_Set(0,0,0)
-                    #    刚退出直角的那 CORNER_RELAX_MS 内不判 —— 转弯必然横偏，
-                    #    不宽限就会「拐完立刻停死」（见 CORNER_RELAX_MS 的注释）。
-                    if (abs(trans) > MAX_TRANS
-                            and time.ticks_diff(now_ms, corner_relax_t0) > CORNER_RELAX_MS):
-                        stop = True
+                    trans, spin = compute_error(rows)   # 只为调试打印，控制见 control()
                 if stop:
                     # ⑤ 死锁解：车停住 → 视野不变 → 下一帧还是没线 → 永远停。
                     #    所以只要「上一次确实在转」，就按那个方向降速续跑一小段，
-                    #    让车自己把线重新扫进画面。
-                    #    只有「看不到线」才续跑。|trans|>MAX_TRANS 那种是明确
-                    #    偏出去了，这时候续跑一个陈旧的转向只会偏得更远，必须停。
+                    #    让车自己把线重新扫进画面。走到这里的一定是「看不到线」
+                    #    （另一条停车路已删），续跑不会把车带偏到更远。
                     lost_line = (valid < MIN_ROWS)
                     if (lost_line and abs(last_mt) > 1.0
                             and time.ticks_diff(now_ms, lost_t0) <= LOST_KEEP_MS):

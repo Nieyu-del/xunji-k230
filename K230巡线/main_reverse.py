@@ -275,14 +275,15 @@ FORWARD = 115                   # 直道基础前进量。2026-11-25 从 92 提�
                                 # mt 变大时 fwd 自动落回 87，cap 仍是 62 一点没少。
                                 # 占空比（scale=80）54.2% → 65.2%，直道 +20%。
                                 # 代价：进弯落差从 2.4 个点变成 13.2 个点，会有减速感。
-FWD_MIN = 40                    # 【实验版】45 -> 40。B 区可行条件是 d+25 <= s-25，
+FWD_MIN = 30                    # 【实验版】45 -> 40 -> 30。B 区可行条件是 d+WD <= s-WD，
                                 # 零反转下 fwd 有最优值 87.5（cap 顶点），fwd 再降额度
                                 # 反而变小 —— 这条规律在放开零反转后**符号翻转**：
                                 # 现在 cap = min(fwd+150, 150-fwd) = 150-fwd，
                                 # fwd 越低 cap 越大，R = fwd/mt 也越小。降速从负和变正和。
-                                # 45 是「能进反转区」的门槛：反转区下界 fwd+25=70，
-                                # 而 s=|mx|+|mt| 最大 30+48.8=78.8 > 70，刚够。
-                                # 62.5 以下才有反转区，45 留 17.5 的余量防止 mx 不够
+                                # 40 会把 B 区顶掉一截：s=62 时 B 区只到 37，40 进不去，
+                                # 被迫退回 A 区（fwd=87），R 从 1.16b 涨到 2.72b。
+                                # 降到 30 后 s=62 时 B 区 [30,37] 可达，R 回到 1.16b。
+                                # 30 的占空比约 24%（scale=80）：慢，但离死区 22% 有余量。
 MT_PEAK = K_SPIN * 61.0         # 48.8 = **正常弯道**里 mt 能达到的量级。spin 是 30 行
                                 # 等权平均，正常巡线时最多推到 61 左右（线整体偏出画面
                                 # 时能到 160，但那种情况本来就该减速，fwd 早就在下限了）。
@@ -311,7 +312,13 @@ WHEEL_MIN = -150                # 【实验版】慢轮下限 25 -> -150，等�
                                 #   s ∈ [fwd+25, 150-fwd] 最慢轮明确反转，可用
                                 # 中间那段是新的禁区，比原来的单一上限麻烦得多。
 WHEEL_MAX = 150                 # 必须等于 STM32 的 APP_WHEEL_CMD_MAX（快轮上限，保留）
-WHEEL_DEAD = 25                 # 死区半径：|目标| < 25 时占空比不到 22%，轮子不转或抖
+WHEEL_DEAD = 22                 # 死区半径：【实验版】25 -> 22。
+                                # 实测 ccr% = 10 + 0.48×|cmd|（scale=80）：
+                                #   cmd=25 -> 22.0%  稳转
+                                #   cmd=22 -> 20.6%  临界
+                                #   cmd=20 -> 19.6%  在死区里
+                                # 取 22 = 临界偏安全。⚠️ 代价：约 44% 的帧有轮子落在
+                                # (20,22) 这段边缘；试车若出现「某个角持续歪」就改回 25。
                                 # 放开反转后必须用它校验「有没有轮子停在孔里」
 MX_MAX = 30                     # 【实验版】横移上限 22 -> 30。
                                 # 理由：要进反转区需要 s >= fwd+25 = 70，
@@ -750,17 +757,32 @@ def control(trans_px, spin_px):
         s = 1.0 if mt > 0 else -1.0
         mx = -s * (DRIFT_K_TRANS * abs(mx) + DRIFT_K_SPIN * abs(mt))
 
-    # 4. 前进量：【实验版】二次曲线 + 可行域校正
-    #    只按 mt 定 fwd 会踩两个坑，实测都出现过：
-    #      坑一 s 落在孔里 → shape_out 退回 A 区把 mt 砍半 → spin=55 的 mt 比
-    #           spin=61 还小，**非单调**（实车表现：急弯能转、稍缓的不转）
-    #      坑二 fwd 压太低 → 中间轮 fwd-d 掉进死区 → mt 被砍到 7.7
+    # 4. 前进量：【实验版】二次曲线 + 可行域投影
+    #    四轮只有三种幅值：最快 fwd+s、最慢 fwd-s、中间 fwd±d
+    #    （s=|mx|+|mt|，d=||mx|-|mt||）。fwd 的可行域是两个**不相连**的区间：
     #
-    #    fwd 的可行域由两个轮子同时决定：
-    #      中间轮 fwd-d >= 25  →  fwd >= d+25        （d = ||mx|-|mt||）
-    #      最慢轮 fwd-s <= -25 →  fwd <= s-25        （明确反转）
-    #    所以 B 区（反转）可行当且仅当 d+25 <= s-25，即 min(|mx|,|mt|) >= 25。
-    #    不可行就退回 A 区（fwd >= s+25，全部正转）。
+    #      A 区（全正转）：最慢轮 fwd-s >= WD  →  fwd >= s+WD
+    #                      快轮   fwd+s <= 150 →  fwd <= 150-s
+    #                      可行当且仅当 s+WD <= 150-s，即 s <= (150-WD)/2 = 64
+    #      B 区（明确反转）：最慢轮 fwd-s <= -WD →  fwd <= s-WD
+    #                        中间轮 fwd-d >= WD  →  fwd >= d+WD
+    #                        可行当且仅当 d+WD <= s-WD，即 min(|mx|,|mt|) >= WD
+    #
+    #    B 区优先（R = fwd/mt，B 区能把 fwd 压到最低），并且**取 B 区下界
+    #    而不是上界**：上界 fwd=s-WD 会让死区越小 R 越大（实测 WD 25->20 时
+    #    R 从 1.14 涨到 1.22），取下界才是真正的最小 R。
+    #    A 区只当 fallback，但必须守住快轮上界 150-s，否则 cap 会把 mt 砍掉。
+    #
+    #    旧版三个 bug（2026-11-25 修）：
+    #      ① 最后一句 max(FWD_MIN, ...) 会把刚算好的上界顶破 → 最慢轮落死区
+    #         → shape_out 救场把 s 缩到 fwd-WD → mt 腰斩（|spin| 40~59 平均砍 73%）
+    #      ② A 区只写了下界 s+WD、没写上界 150-s → fwd=115 配 s=62 算出 177，
+    #         超量程后由 cap 强压，表现为「直道突然被砍 mt」
+    #      ③ B 区取上界 → 死区越小 fwd 越高、R 越大，方向反了
+    #
+    #    无解区（s > 64 且 min(|mx|,|mt|) < WD）：两个区间都空，fwd 落到 a_lo，
+    #    快轮会超 150，交给 shape_out 的 cap 等比压 —— 极弯（|spin|>80，线快出画）
+    #    才会到这里，属于结构性上限，不是 bug。
     r = abs(mt) / MT_PEAK
     if r > 1.0:
         r = 1.0
@@ -768,13 +790,15 @@ def control(trans_px, spin_px):
 
     s_est = abs(max(-MX_MAX, min(MX_MAX, mx))) + abs(max(-CMD_MAX, min(CMD_MAX, mt)))
     d_est = abs(abs(max(-MX_MAX, min(MX_MAX, mx))) - abs(max(-CMD_MAX, min(CMD_MAX, mt))))
-    lo_b = d_est + WHEEL_DEAD               # B 区下界：中间轮不落死区
-    hi_b = s_est - WHEEL_DEAD               # B 区上界：最慢轮明确反转
-    if lo_b <= hi_b:
-        fwd = max(lo_b, min(hi_b, fwd))     # 有反转区就用它，R 最小
+    a_lo = s_est + WHEEL_DEAD
+    a_hi = min(WHEEL_MAX - s_est, WHEEL_MAX - WHEEL_DEAD)
+    b_lo = max(FWD_MIN, d_est + WHEEL_DEAD)
+    b_hi = s_est - WHEEL_DEAD
+    if b_lo <= b_hi:
+        fwd = b_lo                          # B 区：压到最低，R 最小
     else:
-        fwd = max(fwd, s_est + WHEEL_DEAD)  # 没有就退回全正转区
-    fwd = max(FWD_MIN, min(WHEEL_MAX - WHEEL_DEAD, fwd))
+        fwd = max(a_lo, min(a_hi, fwd))     # A 区：守住快轮上界
+    fwd = max(FWD_MIN, fwd)
 
     # 5. 唯一出口
     mx, mt = shape_out(mx, mt, fwd)

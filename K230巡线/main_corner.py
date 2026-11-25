@@ -60,7 +60,7 @@ K230 巡线 · 原帖移植版
   执行  两段：
         ① 盲转  mt = ±CORNER_MT，持续 CORNER_OPEN_MS —— 先快速离开原方向
         ② 放手  交回闭环。画面里还有线就完全按 spin/trans 走；
-               线不够用（valid<MIN_ROWS 或还在撞横线）才用 CORNER_SOFT_MT 保底慢转
+               线不够用（valid<CORNER_EXIT_MIN_ROWS 或还在撞横线）才用 CORNER_SOFT_MT 保底慢转
   退出  底行重新看到"竖直的"线（角度 < CORNER_EXIT_ANGLE）或超时 CORNER_MAX_MS
   冷却  退出后 CORNER_COOLDOWN_MS 内不再触发，防止残余横带把车转成螺旋
 
@@ -234,10 +234,14 @@ FORWARD = 115                   # 直道基础前进量。2026-11-25 从 92 提�
 FWD_MIN = 87                    # 最低前进量。87.5 是零反转额度顶点：
                                 # cap = min(fwd-25, 150-fwd)，fwd=87.5 时 cap=62.5 最大
                                 # → R = b*fwd/cap 最小（1.40b）。再降 fwd 额度反而变小
-MT_PEAK = K_SPIN * 61.0         # 48.8 = 弯道里 mt 的实测上限。spin 是 30 行等权平均，
-                                # 单靠一个脏块最多把它推到 61 左右，乘 K_SPIN 就是 mt 的顶。
-                                # 旧版分母写死 60 是个漏洞：mt 永远到不了 60，fwd 就永远
-                                # 落不回 FWD_MIN（实测 mt=48.8 时 fwd 还有 87.9），
+MT_PEAK = K_SPIN * 61.0         # 48.8 = **正常弯道**里 mt 能达到的量级。spin 是 30 行
+                                # 等权平均，正常巡线时最多推到 61 左右（线整体偏出画面
+                                # 时能到 160，但那种情况本来就该减速，fwd 早就在下限了）。
+                                # 它只用来标定 K_FWD_MT 的斜率：让「mt 到 48.8」正好对应
+                                # 「fwd 降到 FWD_MIN」。**不是 mt 的硬上限**，超过 48.8
+                                # 也照常工作，只是 fwd 停在下限不再往下掉。
+                                # 旧版分母写死 60 是个漏洞：正常弯道 mt 到不了 60，fwd 就
+                                # 永远落不回 FWD_MIN（实测 mt=48.8 时 fwd 还有 87.9），
                                 # 等于这条减速根本没启用。
 K_FWD_MT = (FORWARD - FWD_MIN) / MT_PEAK   # = 0.574。mt 到顶时 fwd 恰好落回 87，
                                 # cap 保在 62；mt 小的时候 fwd 抬到 115 直接跑。
@@ -249,7 +253,13 @@ WHEEL_MIN = 25                  # 慢轮下限。占空比 = 10% + (cmd×scale/1
                                 # scale=80 时 25 → 22.0%（实测能转）
 WHEEL_MAX = 150                 # 必须等于 STM32 的 APP_WHEEL_CMD_MAX
 MX_MAX = 22                     # 横移上限。原帖没有这个限制，我们是拿它保住 mt 的额度
-CMD_MAX = 100                   # 协议量程，对应 STM32 的 APP_CMD_MAX
+CMD_MAX = 150                   # 协议量程，必须等于 STM32 的 APP_CMD_MAX。
+                                # 2026-11-25 从 100 提到 150：FORWARD=115 超过 100，
+                                # 会被 STM32 的 clamp_cmd() 静默夹回 100（实测直道
+                                # 占空比只有 58.0% 而不是 65.2%，提速白做一大半）。
+                                # 两边必须同时改，只改一边等于没改。
+                                # 实际用量：mx<=MX_MAX(22)、fwd∈[87,115]、mt<=128，
+                                # 150 只是外框；真正的约束仍是下面的 WHEEL_MIN/MAX。
 
 # --- 停车判据（原帖：translation 超出 40..160 就 McNamm_Set(0,0,0)）---
 MIN_ROWS = 4                    # 正常爬线时至少要爬到几行，低于它算「线丢了」。
@@ -305,10 +315,16 @@ CORNER_OPEN_MS = 400            # ① 盲转段的时长。到点就交回闭环
                                 #   ω = (90 - ang) / elapsed，令 CORNER_OPEN_MS ≈ 目标角 / ω。
                                 #   目标角建议 55~65°：剩下的交给闭环，不要开环吃掉全部 90°。
 CORNER_SOFT_MT = 28             # ② 放手之后「线还不能用」时的保底转向量。
-                                # 什么时候走保底：valid < MIN_ROWS（线出画）或
+                                # 什么时候走保底：valid < CORNER_EXIT_MIN_ROWS 或
                                 # hit_cross（看到的还是横线，find_line 已截断，
                                 # rows 只剩折角下方几行，trans/spin 趋近 0，
                                 # control() 会算出 mt=0 —— 车其实还没转够）。
+                                # ⚠️ 这里的行数门槛必须是 CORNER_EXIT_MIN_ROWS(6)，
+                                #    不能用 MIN_ROWS(4)。用 4 的话 valid=4~5 会落进
+                                #    「信任 control 但永不满足退出判据」的空档：
+                                #    实测线正好居中时 control 给 mt=0 + fwd=115，
+                                #    车停转直冲，还要等 1400ms 超时才退出，
+                                #    期间 corner_dir 不清零 → 台阶的第二折角也进不来。
                                 # 28 → R = b·fwd/mt = 87/28 ≈ 3.1b，比盲转的 1.5b 柔一半，
                                 # 但方向不丢。再小（24）就转不完台阶的后半段；
                                 # 再大就失去「放手」的意义了。
@@ -338,8 +354,13 @@ CORNER_EXIT_TRANS = 95          # 退出时底行偏差上限（只防脏值，�
 CORNER_EXIT_HOLD = 1            # 连续满足几帧才退出。2 帧 = 125ms，ω=100°/s 时
                                 # 多转 12.5°，正好把 90° 顶成 102°。1 帧足够：
                                 # 角度判据用的是跨 10+ 行的拟合，不是单点，不会闪。
-CORNER_EXIT_MIN_ROWS = 6        # 至少爬到这么多行才敢用角度判据。valid<6 时跨不到
-                                # 10 行，角度估计的噪声比 15° 本身还大。
+CORNER_EXIT_MIN_ROWS = 6        # ⚠️ 一个值管两处，必须保持一致：
+                                #   ① 软转段「信不信 control()」的门槛（主循环里）
+                                #   ② 退出判据「测不测角度」的门槛（主循环里）
+                                # 两处用不同值就会出现空档：valid=4~5 走 control
+                                # 却永远退不出，只能等 CORNER_MAX_MS 超时。
+                                # 为什么是 6：valid<6 时跨不到 10 行，角度估计的
+                                # 噪声比 15° 本身还大（实测真值 10° 时读数 5.7°）。
 CORNER_COOLDOWN_MS = 350        # 退出后多久不再触发。防残余横带把车转成螺旋。
                                 # 原 600：台阶形（转90° → 走一小段 → 再折回来）的第二个
                                 # 折角，车程常常短于 600ms，冷却没结束就不触发 → 直冲。
@@ -352,7 +373,14 @@ CORNER_COOLDOWN_MS = 350        # 退出后多久不再触发。防残余横带�
 # 把停车推迟 400ms —— 自检日志「第 27 帧（1080ms）才停」正是它一到期就停的证据。
 CORNER_DIR_BIAS = 0.30          # 方向判据：左右黑占比之差超过它才认方向。
                                 # 实测 L 形是 0.00 vs 1.00（差 1.0），T 形是 1.00 vs 1.00（差 0）
-CORNER_DIR_MIN_PX = 20          # 交界某一侧的采样区窄于它就不判方向（车贴边时会退化）
+CORNER_DIR_MIN_PX = 40          # 交界某一侧的采样区窄于它就不判方向（车贴边时会退化）。
+                                # 原 20：只挡住 lo<20，而 lo=20 时 stride=4 只剩 5 个
+                                # 采样点 —— 拿 5 个点判 90° 折角方向等于掷硬币，
+                                # 判反就是朝错误方向硬转。40px = 10 个点，是能用的下限。
+                                # 实测：junction=60 时左侧只有 5 点（旧值放行，危险）；
+                                #       junction=80 时 10 点（新值刚好放行）。
+                                # 代价：车贴到画面边缘 40px 以内时不判方向 → 不触发
+                                # 直角，按横线继续走（安全，但那个角得靠闭环慢慢磨）。
 CORNER_DIR_STRIDE = 4           # 方向扫描的像素步长。320/4 = 80 次 get_pixel，
                                 # 只有撞横线时每帧做一次，不影响正常帧率
 CORNER_TRIGGER_ROWS = 3         # 横线下方至少还剩这么多行才允许进入状态。
@@ -374,7 +402,7 @@ DRIFT_HEADING_MIN = 8.0         # 飘移的「航向门限」：|spin - translat
 UART_TX_PIN = 11
 UART_RX_PIN = 12
 BAUDRATE = 115200
-FRAME_FMT = "M{:d},{:d},{:d}\n"   # M{mx},{fwd},{mt}，各 ±100；全零 = 停车
+FRAME_FMT = "M{:d},{:d},{:d}\n"   # M{mx},{fwd},{mt}，各 ±150（CMD_MAX）；全零 = 停车
 
 # --- 调试 ---
 DEBUG_DISPLAY = False
@@ -547,7 +575,10 @@ def cross_direction(img, y, junction_x):
     if hi > IMG_W:
         hi = IMG_W
     if lo < CORNER_DIR_MIN_PX or IMG_W - hi < CORNER_DIR_MIN_PX:
-        return 0                   # 交界贴边，两侧采样区不对称，不冒险
+        # 交界贴边：某一侧采样区不到 40px（= 10 个采样点），方向的统计量
+        # 只剩不到 10 个样本，噪声能轻易盖过 0.30 的判据 → 判反就朝反方向
+        # 硬转 90°，比不转更糟。这里宁可放弃。
+        return 0
 
     lc = 0
     ln = 0
@@ -759,12 +790,18 @@ def main():
                     # ② 放手：交回闭环，按线的实际位置收敛。
                     #    只有「画面里有一条干净、竖直方向的线」才完全信任 control()；
                     #    其它两种情况必须保底慢转，否则一放手就直冲：
-                    #      a) valid 太少 —— 线出画了
+                    #      a) valid 不够 —— 线出画了，或者只剩几行（< 6 行时
+                    #         control() 拿 4~5 个采样点算出的 trans/spin 不可信。
+                    #         实测：线正好居中时它给 mt=0 + fwd=115，车停转直冲，
+                    #         而且退出判据要 valid>=6，这段时间还退不出去，
+                    #         只能等 CORNER_MAX_MS 超时。详见 CORNER_SOFT_MT 注释）
                     #      b) hit_cross  —— 看到的还是那根横线，find_line 已被截断，
                     #                       rows 里只剩折角下方几行，trans/spin 都趋近 0，
                     #                       control() 会给出 mt=0。此时车其实还没转够。
+                    #    a 的门槛必须和退出判据同一个值（CORNER_EXIT_MIN_ROWS），
+                    #    否则 valid=4~5 会落进「走 control 但退不出」的空档。
                     state = "r" if corner_dir > 0 else "l"
-                    if valid >= MIN_ROWS and not hit_cross:
+                    if valid >= CORNER_EXIT_MIN_ROWS and not hit_cross:
                         trans, spin = compute_error(rows)
                         mx, mt, fwd = control(trans, spin)
                     else:
@@ -787,11 +824,20 @@ def main():
                 #   ② rows 太少且不是因为横线 —— 线丢了
                 #   ③ rows 太少但是撞横线停的 —— 车已经进路口，必须继续走（原帖不停车）
                 # ②③ 必须分开：合并就会退化成「直角处一撞横线就停死」的死锁。
+                #
+                # 但 ③ 的「进了路口」不能只看 hit_cross：valid=1~2 时横线几乎
+                # 占满下方，cross_direction 的左右采样区全落在黑里（lf=rf=1.0）
+                # 判不出方向 → 进不了直角状态，这时若还放行 control()，就是拿
+                # 单行数据算满舵（实测 valid=1、底行偏 40px → 发 mt=32）。
+                # 所以要求横线下方至少留 CORNER_TRIGGER_ROWS 行 —— 和直角
+                # 触发判据用同一个数，两处语义才一致。
+                #
                 # 停车现在只剩两条原因：线完全没了（valid==0）、线太少
-                # （valid<MIN_ROWS 且没撞横线）。原来还有第三条「底行偏差
-                # > MAX_TRANS」，已删除 —— 它量的是误差不是控制量饱和，而且
-                # 停车即死锁。理由写在常量区「已删除 MAX_TRANS」那段。
-                stop = (valid == 0) or (valid < MIN_ROWS and not hit_cross)
+                # （valid<MIN_ROWS 且没到「进路口」的标准）。原来还有第三条
+                # 「底行偏差 > MAX_TRANS」，已删除 —— 它量的是误差不是控制量
+                # 饱和，而且停车即死锁。理由写在常量区「已删除 MAX_TRANS」那段。
+                cross_ok = hit_cross and valid >= CORNER_TRIGGER_ROWS
+                stop = (valid == 0) or (valid < MIN_ROWS and not cross_ok)
                 if not stop:
                     trans, spin = compute_error(rows)   # 只为调试打印，控制见 control()
                 if stop:

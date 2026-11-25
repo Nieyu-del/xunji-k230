@@ -734,6 +734,46 @@ def compute_error(rows):
     return trans, spin
 
 
+def _pick_fwd(mx, mt, s_est, d_est):
+    """无解区（s>64 且 A/B 两个解析区都空）的三个候选，试算取 mt 保留最多的。
+
+    为什么必须试算：shape_out 的 cap 会按 fwd 把 s 等比压缩，压完 d 也跟着缩，
+    中间轮落不落死区取决于**缩后**的 d。缩前估不准，而且三个候选各对应一种
+    不同的「缩法」，没有统一解析式。
+
+    三候选（对应三条物理路径，缺一就会出现「明明能转却腰斩」）：
+      c1 中间轮缩后明确反转 —— R 最小，急弯首选
+         条件 d·s'/s >= FWD_MIN+WD（s' = min(s, 150-FWD_MIN) = 120）
+      c2 中间轮正转侧的最低 fwd —— 解 f - d(150-f)/s = WD+1
+         适用 s+d > 127（会缩 s）；s+d <= 127 时不缩，此式偏大但安全
+      c3 A 区靠 cap 缩 s：令 150-f = f-WD 得 f = (150+WD)/2 = 86
+         mx 小、mt 中等时只有这条路（中间轮既不敢反转、正转又够不着）
+    """
+    avail = WHEEL_MAX - FWD_MIN
+    s_c = s_est if s_est < avail else avail
+    c1 = FWD_MIN if d_est * s_c >= (FWD_MIN + WHEEL_DEAD) * s_est else -1.0
+    c2 = ((WHEEL_DEAD + 1.0) * s_est + WHEEL_MAX * d_est) / (s_est + d_est)
+    # c2 必须 <= (150-WD)/2 = 64：cap 缩完后最慢轮 = 2f-150，
+    # 要求它 <= -WD → f <= 64。超过 64 就掉进「最慢轮死区」那条带（64,86）。
+    c2 = min(c2, (WHEEL_MAX - WHEEL_DEAD) * 0.5)
+    c3 = (WHEEL_MAX + WHEEL_DEAD) * 0.5
+
+    best_key = -1.0
+    best_f = FWD_MIN
+    for c in (c1, c2, c3):
+        if c < 0.0:
+            continue
+        if c < FWD_MIN:
+            c = FWD_MIN
+        elif c > FORWARD:
+            c = FORWARD
+        _, t2 = shape_out(mx, mt, c)
+        if abs(t2) > best_key:
+            best_key = abs(t2)
+            best_f = c
+    return best_f
+
+
 # ============================================================
 # 五、控制：原帖公式 + 飘移 + 放开反转
 # ============================================================
@@ -765,40 +805,49 @@ def control(trans_px, spin_px):
     #                      快轮   fwd+s <= 150 →  fwd <= 150-s
     #                      可行当且仅当 s+WD <= 150-s，即 s <= (150-WD)/2 = 64
     #      B 区（明确反转）：最慢轮 fwd-s <= -WD →  fwd <= s-WD
+    #                        快轮   fwd+s <= 150 →  fwd <= 150-s   ← 四个约束缺一不可
     #                        中间轮 fwd-d >= WD  →  fwd >= d+WD
-    #                        可行当且仅当 d+WD <= s-WD，即 min(|mx|,|mt|) >= WD
+    #                        可行当且仅当 d+WD <= min(s-WD, 150-s)
     #
     #    B 区优先（R = fwd/mt，B 区能把 fwd 压到最低），并且**取 B 区下界
     #    而不是上界**：上界 fwd=s-WD 会让死区越小 R 越大（实测 WD 25->20 时
     #    R 从 1.14 涨到 1.22），取下界才是真正的最小 R。
     #    A 区只当 fallback，但必须守住快轮上界 150-s，否则 cap 会把 mt 砍掉。
     #
-    #    旧版三个 bug（2026-11-25 修）：
+    #    已修的 bug（2026-11-25）：
     #      ① 最后一句 max(FWD_MIN, ...) 会把刚算好的上界顶破 → 最慢轮落死区
     #         → shape_out 救场把 s 缩到 fwd-WD → mt 腰斩（|spin| 40~59 平均砍 73%）
     #      ② A 区只写了下界 s+WD、没写上界 150-s → fwd=115 配 s=62 算出 177，
     #         超量程后由 cap 强压，表现为「直道突然被砍 mt」
     #      ③ B 区取上界 → 死区越小 fwd 越高、R 越大，方向反了
+    #      ④ **B 区漏了快轮上界**（最要命的一条）：极弯 |spin|=160 时 s=158、d=98，
+    #         b_lo=120 <= b_hi=136 判定「可行」，于是 fwd=120。可 cap=150-120=30，
+    #         s 被强压到 30，mt 从 128 砍到 24 —— 表现为「快到弯心反而满速直冲」。
+    #         补上 fwd <= 150-s 之后 b_hi=-8 < b_lo，正确地判成不可行。
     #
-    #    无解区（s > 64 且 min(|mx|,|mt|) < WD）：两个区间都空，fwd 落到 a_lo，
-    #    快轮会超 150，交给 shape_out 的 cap 等比压 —— 极弯（|spin|>80，线快出画）
-    #    才会到这里，属于结构性上限，不是 bug。
+    #    无解区（s > 64 且 B 区也空）：交给 _pick_fwd 的三候选试算。s>64 就说明
+    #    「转弯需求超过全正转能力」，必须靠内侧轮反转；而反转的可行域被快轮 150
+    #    卡成一条窄缝，缝在哪跟 fwd 非线性耦合（cap 缩 s → d 跟着缩 → 中间轮
+    #    落不落死区又变了）。解析式在缝边上必错，所以三个候选各试一次。
     r = abs(mt) / MT_PEAK
     if r > 1.0:
         r = 1.0
     fwd = FORWARD - (FORWARD - FWD_MIN) * r * r
 
-    s_est = abs(max(-MX_MAX, min(MX_MAX, mx))) + abs(max(-CMD_MAX, min(CMD_MAX, mt)))
-    d_est = abs(abs(max(-MX_MAX, min(MX_MAX, mx))) - abs(max(-CMD_MAX, min(CMD_MAX, mt))))
-    a_lo = s_est + WHEEL_DEAD
-    a_hi = min(WHEEL_MAX - s_est, WHEEL_MAX - WHEEL_DEAD)
+    mx_c = max(-MX_MAX, min(MX_MAX, mx))
+    mt_c = max(-CMD_MAX, min(CMD_MAX, mt))
+    s_est = abs(mx_c) + abs(mt_c)
+    d_est = abs(abs(mx_c) - abs(mt_c))
+    a_lo = max(FWD_MIN, s_est + WHEEL_DEAD)
+    a_hi = WHEEL_MAX - s_est
     b_lo = max(FWD_MIN, d_est + WHEEL_DEAD)
-    b_hi = s_est - WHEEL_DEAD
+    b_hi = min(s_est - WHEEL_DEAD, WHEEL_MAX - s_est)
     if b_lo <= b_hi:
         fwd = b_lo                          # B 区：压到最低，R 最小
+    elif a_lo <= a_hi:
+        fwd = max(a_lo, min(a_hi, fwd))     # A 区：全正转，守住快轮上界
     else:
-        fwd = max(a_lo, min(a_hi, fwd))     # A 区：守住快轮上界
-    fwd = max(FWD_MIN, fwd)
+        fwd = _pick_fwd(mx, mt, s_est, d_est)   # 无解区：三候选试算
 
     # 5. 唯一出口
     mx, mt = shape_out(mx, mt, fwd)

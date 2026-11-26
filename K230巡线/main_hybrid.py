@@ -31,9 +31,9 @@ K230 巡线 · 【实验版：放开零反转】
     但那是「慢慢拐小弯」，不是「高速漂移」。
   · 内侧轮 -35，会穿过死区做正反转切换。STM32 速度环有 PI，过零那几十毫秒
     输出与实际不符，可能有一下顿挫。这个只能实车看。
-  · spin 45~48 之间有个断层：漂移开关（DRIFT_HEADING_MIN=8）在此翻转，
-    mx 从 -30 跳到 +18，R 从 1.13b 跳到 2.19b。不是本文件引入的，
-    是原帖「航向门限」的固有跳变，但放开反转后它作用在 fwd 上，更明显。
+  · （已修 2026-11-26）spin 45~48 曾经的断层来自漂移的航向门限在 |heading|=8
+    处硬翻转：mx 从 -30 跳到 +18、R 从 1.13b 跳到 2.19b。现在 |heading| 3→8
+    与 |mt| 14→20 两道都是渐变，主弯道帧间最大跳变 60.1 → 2.4 点。
   · 极弯（spin>75，线快出画）退步 15%。
 
 ====================================================================
@@ -253,9 +253,25 @@ LEAD_COMP = 0.0                 # trans 折算回车心：trans_c = trans - LEAD
 
 # --- 飘移（原帖「四、飘移」）---
 DRIFT_ON = True                 # 关掉就退回原帖第一版（贴内线走，不甩尾）
-DRIFT_ENTER = 20.0              # |mt| 超过它才开始飘。原帖是 |spin指令|>20，
-                                # 折算 ≈7.7px×K_SPIN=6.2；这里放大到 20，
-                                # 因为零反转下 mt=20 才是「明显在转弯」，再小飘了会摆
+DRIFT_ENTER = 20.0              # |mt| 到它时飘移权重 = 1（全量反打）。原帖是
+                                # |spin指令|>20，折算 ≈7.7px×K_SPIN=6.2；这里放大
+                                # 到 20，因为零反转下 mt=20 才是「明显在转弯」
+DRIFT_FADE_MT = 14.0            # 权重斜坡的下端：|mt| 从 14 爬到 20，权重 0→1。
+                                # 原来是硬开关（<20 完全不飘、一过 20 全量反打），
+                                # 阈值处 mx 一帧跳 2.5|mx|+0.9·DRIFT_ENTER（trans=8
+                                # 时 27 点、四轮 35 点）；而 S 弯换向必穿 ±20 两次，
+                                # 那就是「连续弯一顿一顿」的根。改成斜坡后 w=1 的
+                                # 区域与旧版逐点相同（全网格 22500 帧 0 差），只有
+                                # 14~20 之间是新长出来的。
+                                # 14 的来源：直道视觉噪声按 ±10px 估（折 mt=8），
+                                # 14 留 6 点余量。再往下 10→spin12.5、8→spin10，
+                                # 会被噪声蹭出反向（实测 trans=20、spin=5 时
+                                # 全量反打给 mx=-17.1，而车该往 +9 走）。
+DRIFT_FADE_HEADING = 3.0        # 航向权重斜坡的下端：|heading| 从 3 爬到
+                                # DRIFT_HEADING_MIN(8.0，定义在 494 行)，权重 0→1。
+                                # 只把 |mt| 那道变斜坡不够：实测 trans=±48 时跳变
+                                # 仍是 60.1 点，只是从 spin=25 挪到 spin=trans+8。
+                                # 两道都渐变，主弯道帧间最大跳变 60.1 → 2.4 点。
 DRIFT_K_TRANS = 1.50            # 【实验版】0.46 -> 1.50（原帖原值，不折算）
 DRIFT_K_SPIN = 0.90             # 【实验版】0.28 -> 0.90（原帖原值，不折算）
                                 # 为什么实验版反而要用原帖的大系数：
@@ -809,11 +825,23 @@ def control(trans_px, spin_px):
     # 3. 飘移：原帖「四、飘移」——mt 够大时把 mx 反打到弯的外侧
     #    if(spin>20) translation = -1.5|T| - 0.9|S|
     #    符号：mt>0 是右转，反打就是往左（mx<0），车头朝内、车身往外 → 侧滑角
+    #
+    #    权重是**斜坡**不是开关（2026-11-26 改）：|mt| 14→20、|heading| 3→8
+    #    两道各自从 0 爬到 1，相乘得 w，mx = (1-w)·原值 + w·反打值。
+    #    w=1 的区域与旧版逐点相同，只是阈值附近不再是断崖。旧的 if 在 |mt|=20
+    #    处让 mx 一帧跳 2.5|mx|+0.9·20（trans=8 时 27 点、四轮 35 点），而 S 弯
+    #    换向必穿 ±20 两次 —— 那就是「连续弯一顿一顿」的来源。
     heading = spin_px - trans_px    # 直道平行偏移时两者相等 → 0；真弯里远段偏得多 → 大
-    if (DRIFT_ON and abs(mt) > DRIFT_ENTER
-            and abs(heading) >= DRIFT_HEADING_MIN):
-        s = 1.0 if mt > 0 else -1.0
-        mx = -s * (DRIFT_K_TRANS * abs(mx) + DRIFT_K_SPIN * abs(mt))
+    if DRIFT_ON and abs(mt) > 1e-9:
+        wm = (abs(mt) - DRIFT_FADE_MT) / (DRIFT_ENTER - DRIFT_FADE_MT)
+        wm = 0.0 if wm < 0.0 else (1.0 if wm > 1.0 else wm)
+        wh = (abs(heading) - DRIFT_FADE_HEADING) / (DRIFT_HEADING_MIN - DRIFT_FADE_HEADING)
+        wh = 0.0 if wh < 0.0 else (1.0 if wh > 1.0 else wh)
+        w = wm * wh
+        if w > 0.0:
+            s = 1.0 if mt > 0 else -1.0
+            md = -s * (DRIFT_K_TRANS * abs(mx) + DRIFT_K_SPIN * abs(mt))
+            mx = mx + w * (md - mx)
 
     # 4. 前进量：【混合版】零反转匀速优先，撑不住才放开反转
     #
@@ -941,8 +969,9 @@ def main():
 
     print("[INFO] 原帖移植版 | {}x{} | 窗口 y={}..{} | 爬 {} 行/步长 {} | THRESH<={}".format(
         IMG_W, IMG_H, WIN_Y, WIN_Y + WIN_H, LINE_ROWS, LINE_STEP, THRESH_HI))
-    print("[INFO] K_SPIN={} K_TRANS={} 飘移={} (进来 {} / 反打 {}·T+{}·S)".format(
-        K_SPIN, K_TRANS, DRIFT_ON, DRIFT_ENTER, DRIFT_K_TRANS, DRIFT_K_SPIN))
+    print("[INFO] K_SPIN={} K_TRANS={} 飘移={} (mt {}→{} / 航向 {}→{} 渐进, 反打 {}·T+{}·S)".format(
+        K_SPIN, K_TRANS, DRIFT_ON, DRIFT_FADE_MT, DRIFT_ENTER,
+        DRIFT_FADE_HEADING, DRIFT_HEADING_MIN, DRIFT_K_TRANS, DRIFT_K_SPIN))
     print("[INFO] 直角: 盲转 {}ms(mt={}) -> 软转 mt={} 上限 {}ms | 冷却 {}ms".format(
         CORNER_OPEN_MS, CORNER_MT, CORNER_SOFT_MT, CORNER_MAX_MS,
         CORNER_COOLDOWN_MS))

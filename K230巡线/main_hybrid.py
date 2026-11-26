@@ -561,9 +561,16 @@ def shape_out(mx, mt, fwd):
     # 都不满足就退回 A 区。退回会让转弯变弱，但绝不会把轮子停在死区里。
     d = abs(abs(mx) - abs(mt))
     lim = fwd - WHEEL_DEAD
+    d_ok = (d <= lim) or (d >= fwd + WHEEL_DEAD)
     safe_a = s <= lim
-    safe_b = (s >= fwd + WHEEL_DEAD) and (d <= lim or d >= fwd + WHEEL_DEAD)
-    if not (safe_a or safe_b):
+    safe_b = (s >= fwd + WHEEL_DEAD) and d_ok
+    # C 区（慢轮停在死区里）：fwd - s 落在 ±WHEEL_DEAD 之间时，慢轮本来
+    # 就只剩十几点指令，物理上转不动。旧版为了「不许停」会把 s 压到
+    # fwd-WHEEL_DEAD，连带把 mt 砍掉 15~20%，换来的是 fwd 从 86 掉到 60
+    # 的阶跃 —— 慢轮从 +22 直接换向到 -22，这才是「转弯一顿一顿」的根。
+    # 既然这段无论怎么取都躲不开死区，就承认它停着，只要求中间轮安全。
+    safe_c = (-WHEEL_DEAD < (fwd - s) < WHEEL_DEAD) and d_ok
+    if not (safe_a or safe_b or safe_c):
         if lim <= 1e-6:
             return 0.0, 0.0
         k = lim / s
@@ -894,7 +901,13 @@ def control(trans_px, spin_px):
         if b_lo <= b_hi:
             fwd = b_lo                          # B 区：压到最低，R 最小
         else:
-            fwd = _pick_fwd(mx, mt, s_est, d_est)   # 孔区：沿用反向版的三候选
+            # 孔区（s 在 64~90 之间）：慢轮必然落进死区，怎么取都躲不开。
+            # 既然躲不开，就选「不砍 mt」的那个 —— fwd = WHEEL_MAX - s 让
+            # cap 恰好等于 s，shape_out 不必缩，mt 全留、fwd 随 s 连续下降。
+            # 代价是慢轮停转（四驱变三驱）；换来主弯道那处 26 点阶跃变 8 点、
+            # 且 RR 轮不再换向。降不到 FWD_MIN 以下时仍退回三候选。
+            _fill = WHEEL_MAX - s_est
+            fwd = _fill if _fill >= FWD_MIN else _pick_fwd(mx, mt, s_est, d_est)
 
     # 5. 唯一出口
     mx, mt = shape_out(mx, mt, fwd)

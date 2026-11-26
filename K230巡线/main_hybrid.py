@@ -841,6 +841,11 @@ def control(trans_px, spin_px):
         if w > 0.0:
             s = 1.0 if mt > 0 else -1.0
             md = -s * (DRIFT_K_TRANS * abs(mx) + DRIFT_K_SPIN * abs(mt))
+            # md 先夹到 ±MX_MAX 再插值：不夹的话 md 能到 -70，而出口那一道
+            # clamp 又必然把它压到 -30，等于插值斜坡的后 40% 全白跑
+            # （trans=40 时 w 到 0.63 就贴地板）。夹紧后斜坡才真的用满 0→1。
+            # w=1 时两种写法出口都是 -30，所以稳态漂移强度一点没变。
+            md = -MX_MAX if md < -MX_MAX else (MX_MAX if md > MX_MAX else md)
             mx = mx + w * (md - mx)
 
     # 4. 前进量：【混合版】零反转匀速优先，撑不住才放开反转

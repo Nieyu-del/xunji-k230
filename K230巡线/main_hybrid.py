@@ -95,11 +95,14 @@ K230 巡线 · 原帖移植版
    偏出」时会误反打（trans 与 spin 相等、heading=0，但 |mt| 很大 → 往弯外甩，
    越偏越远），这个参数是给实车留的出口，改成 0 就等于退回原帖语义。
 
-【本文件在 main_origin.py 之上加了三件事】
+【本文件在 main_origin.py 之上加了四件事】
 
 1. 直角状态机（两段式，见下）
 2. 横线复核：fill 达标后再全宽验一次连续黑段，急弯不再被误截断
 3. 失线续跑：valid<MIN_ROWS 时按最后方向降速走一小段，不当场停死
+4. 终点停车：撞到「横贯画面」的横线时按时间走完最后一段再停死（见 FINISH_*）。
+   和直角的区别就是 cross_direction 的返回值：直角只往一侧折 → ±1，
+   终点线横跨整条赛道、交界两侧都黑 → 0。实测偏 40px 仍是 0，L 形全是 ±1
 
 原帖没有直角。通读全文，TOC 只有「找路 / 循路 / 效果视频 / 飘移 / 画面裁切」，
 "直角"、"十字"、"环岛" 一次都没出现 —— 它的赛道是连续弯道。
@@ -446,6 +449,28 @@ LOST_MT = 32                    # 续跑时的转向量（沿用最后一次的�
                                 # 32 → R = 62/32 ≈ 1.9b，比盲转柔、比软转硬。
                                 # 目的不是「转过这个弯」，是「别停在原地，让线重新进画面」。
                                 # 现在 cap 余量 56 点，想加大可以直接上，不再受 37 限制。
+
+# --- 终点停车（贴地、横贯画面的一条横线）---
+FINISH_ON = True                # 总开关。关掉 = 完全退回「没有终点概念」的行为
+FINISH_HOLD = 3                 # 连续几帧都判成「终点线」才置位。3 帧 ≈ 60~100ms；
+                                # 单帧抖一下就停是灾难，但要求太多帧又会让车冲过线
+FINISH_DETECT_Y = 210           # 横线所在行 >= 它才算「确认终点」。窗口是 180..239，
+                                # 180 = 车头前约 35cm、239 = 约 15cm，所以 210 ≈ 25cm。
+                                # 调小 = 更早认（容易把远处横带当终点），调大 = 更靠近才认
+FINISH_JX_MIN = 80              # 横线与竖线交界的合法 x（绝对坐标，画面中心 160）。
+FINISH_JX_MAX = 240             # cross_direction 在交界贴边时无条件返回 0（两侧都
+                                # 采不到样），那是伪信号 —— 不排除就会把「车贴边跑
+                                # + 任意横带」认成终点。80/240 正好是它的贴边边界
+FINISH_FWD = 100                # 终点接近段的前进量。确认终点后不再看视觉，直着走完
+                                # 最后一段：线已经贴到画面底边甚至滑出去，残余 rows
+                                # 只剩边界几行，用它纠偏只会让车在线上摆一下
+FINISH_ROLL_MS = 2300           # 确认终点后走多久才发 0 —— 这是停车位置的唯一旋钮。
+                                # 确认点车头距线 ≈ 15 + (239-210)/3 ≈ 25cm，
+                                # FINISH_FWD=100 时约 10.7cm/s → 25/10.7 ≈ 2340ms。
+                                # ⚠️ 停早了调大、冲过线调小；改了 FORWARD / scale /
+                                # FULL 都要重标。为什么不用「线滑出画面」判停：
+                                # 摄像头看不到车头正下方，而终点线后面如果还有赛道，
+                                # 线会从底边滑走、竖线却还在，那个条件永远不成立
 
 # --- 直角状态机（原帖没有，见文件头）---
 CORNER_ON = True                # 关掉 = 退回 main_origin.py 的行为（直角直冲）
@@ -1032,6 +1057,11 @@ def main():
     lost_t0 = -LOST_KEEP_MS - 1     # 最后一次「有线并且发出了非零转向」的时刻
     last_mt = 0.0                   # 最后一次的转向指令，续跑沿用它的符号
 
+    # 终点停车的状态（贴地横线，判据见 FINISH_* 常量）
+    finish_cnt = 0                  # 连续判成「终点线」的帧数
+    finish_t0 = -1                  # 确认终点的时刻，-1 = 还没确认
+    finished = False                # 已停车。置位后不再恢复（理由见主循环）
+
     print("[INFO] 原帖移植版 | {}x{} | 窗口 y={}..{} | 爬 {} 行/步长 {} | THRESH<={}".format(
         IMG_W, IMG_H, WIN_Y, WIN_Y + WIN_H, LINE_ROWS, LINE_STEP, THRESH_HI))
     print("[INFO] K_SPIN={} K_TRANS={} 飘移={} (mt {}→{} / 航向 {}→{} 渐进, 反打 {}·T+{}·S)".format(
@@ -1042,6 +1072,9 @@ def main():
         CORNER_COOLDOWN_MS))
     print("[INFO] 横线: fill>={} 且 全宽连续段>={}px | 失线续跑 {}ms fwd={} mt={} | LEAD_COMP={}".format(
         CROSS_FILL, CROSS_WIDE, LOST_KEEP_MS, LOST_FWD, LOST_MT, LEAD_COMP))
+    if FINISH_ON:
+        print("[INFO] 终点: 横线进到 y>={} 且两侧都黑 -> 连续 {} 帧确认 | 确认后走 {}ms(fwd={}) 停车".format(
+            FINISH_DETECT_Y, FINISH_HOLD, FINISH_ROLL_MS, FINISH_FWD))
 
     try:
         while True:
@@ -1052,16 +1085,48 @@ def main():
             valid = len(rows)
             now_ms = time.ticks_ms()
 
-            # ---- 直角状态机（原帖没有，见文件头）----
-            # 触发：撞横线 且 方向判得出来。冷却期内不触发，防止拐完被残余横带再拉进去。
-            if (CORNER_ON and corner_dir == 0 and hit_cross
-                    and valid >= CORNER_TRIGGER_ROWS
+            # ---- 撞横线时判一次方向：±1 = 只往一侧折（直角），0 = 两侧都黑 ----
+            # 一次扫描两个用途：直角靠它决定往哪转，终点靠它确认「横贯画面」。
+            # 不能再看 valid：线贴到车头时 valid=0，而那正是终点最后能确认的时刻。
+            cross_d = 9                 # 9 = 本帧没测，-1/0/+1 之外的哨兵
+            if (hit_cross and corner_dir == 0
                     and time.ticks_diff(now_ms, corner_cool_t0) > CORNER_COOLDOWN_MS):
-                d = cross_direction(img, cross_y, junction_x)
-                if d != 0:
-                    corner_dir = d
+                cross_d = cross_direction(img, cross_y, junction_x)
+                # 直角触发：方向判得出来，且横线下方还留着足够的行（见 CORNER_TRIGGER_ROWS）
+                # finish_t0 >= 0 说明已经确认终点，那之后不该再进直角
+                if (cross_d != 0 and CORNER_ON and valid >= CORNER_TRIGGER_ROWS
+                        and finish_t0 < 0):
+                    corner_dir = cross_d
                     corner_t0 = now_ms
                     corner_hold = 0
+
+            # ---- 终点判定（贴地、横贯画面的一条横线）----
+            # 为什么 cross_d==0 就是终点：直角的胶带只往一侧折，交界两侧一侧黑一侧白
+            # （实测 lf/rf = 0.00/1.00 → ±1）；终点线横跨整条赛道，交界两侧都是黑的，
+            # 判不出方向 → 返回 0。T 形路口也会返回 0，但本赛道没有 T 形。
+            # 确认之后靠时间走完最后 25cm，**不再依赖视觉**：摄像头看不到车头正下方，
+            # 线贴到底边之后画面里就没有它了 —— 后面有没有赛道都一样没。
+            # finished 一旦置位就不再恢复：车停下 → 视野不变 → 退出条件永远成立，
+            # 加恢复条件只会变成「停一下又跑」。
+            if FINISH_ON and not finished:
+                if finish_t0 < 0:
+                    # ① 确认：横线已进窗口下半部，且横贯画面
+                    if (cross_d == 0 and cross_y >= FINISH_DETECT_Y
+                            and FINISH_JX_MIN <= junction_x <= FINISH_JX_MAX):
+                        finish_cnt += 1
+                        if finish_cnt >= FINISH_HOLD:
+                            finish_t0 = now_ms
+                            if DEBUG_PRINT:
+                                print("[FINISH] 确认终点 cy={} jx={} -> 再走 {}ms".format(
+                                    cross_y, junction_x, FINISH_ROLL_MS))
+                    else:
+                        finish_cnt = 0
+                elif time.ticks_diff(now_ms, finish_t0) >= FINISH_ROLL_MS:
+                    # ② 时间到 → 停车
+                    finished = True
+                    if DEBUG_PRINT:
+                        print("[FINISH] 停车 elapsed={}ms".format(
+                            time.ticks_diff(now_ms, finish_t0)))
 
             # 退出：车身转到位 = 画面里那条新边的「倾角」接近竖直。
             # 用角度而不是绝对像素差，原因见 CORNER_EXIT_ANGLE 的注释
@@ -1098,7 +1163,20 @@ def main():
             mx = mt = fwd = 0.0
             state = "N"
 
-            if corner_dir != 0:
+            if finished:
+                # ⑥ 终点已过：每帧只发零，不再恢复
+                state = "F"
+                mx = mt = fwd = 0.0
+                uart.write(FRAME_FMT.format(0, 0, 0))
+            elif finish_t0 >= 0:
+                # ⑤ 终点接近：最后一段直着走，不看视觉（理由见 FINISH_FWD）。
+                # 优先级必须高于下面的 stop / 续跑：线已经贴到车头，valid 会掉到 0，
+                # 不接管的话会被「丢线」逻辑提前停在半路，走不到线上
+                state = "G"
+                mx = mt = 0.0
+                fwd = FINISH_FWD
+                uart.write(FRAME_FMT.format(0, int(fwd), 0))
+            elif corner_dir != 0:
                 el = time.ticks_diff(now_ms, corner_t0)
                 if el < CORNER_OPEN_MS:
                     # ① 盲转：不走比例/PID，不受 rows 噪声干扰
@@ -1191,7 +1269,7 @@ def main():
             if DEBUG_PRINT and frame % PRINT_EVERY == 0:
                 # T=底行偏差 S=spin（喂给 control 的就是它）
                 # mt/mx 是发出去的值 valid=爬到几行
-                # st: N=正常 R/L=直角盲转 r/l=直角放手 K=失线续跑 S=停车
+                # st: N=正常 R/L=直角盲转 r/l=直角放手 K=失线续跑 S=停车 G=终点接近 F=终点停
                 # （续跑用 K 不用 L：L 已经被「直角左盲转」占用，日志里分不清）
                 print("st={} T={:.0f} S={:.0f} -> mx={:.1f} mt={:.1f} fwd={:.0f} rows={} cross={}".format(
                     state, trans, spin, mx, mt, fwd, valid, 1 if hit_cross else 0))

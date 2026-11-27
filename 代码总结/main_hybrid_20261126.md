@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| 源文件 | `C:/Users/niele/Desktop/寻迹/K230巡线/main_hybrid.py` |
+| 源文件 | `K230巡线/main_hybrid.py` |
 | 行数 / commit | 1137 行 / `3e55e34`（2026-11-26 00:24，「新增实验版 main_hybrid.py：零反转优先 + 快轮满载」） |
 | 总结时间 | 2026-11-26 |
 | 覆盖范围 | **控制链路**：`shape_out` → `compute_error` → `_pick_fwd` → `control` → 主循环 → 发帧。找线（`_find_seed` / `_row_center` / `_row_wide` / `find_line` / `cross_direction`）只记用途，未逐行展开；常量区只做参数表；初始化与收尾简记。 |

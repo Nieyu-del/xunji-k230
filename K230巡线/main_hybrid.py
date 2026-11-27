@@ -602,8 +602,15 @@ BAUDRATE = 115200
 FRAME_FMT = "M{:d},{:d},{:d}\n"   # M{mx},{fwd},{mt}，各 ±150（CMD_MAX）；全零 = 停车
 
 # --- 调试 ---
+# 三个开关跑车必须全部 False。DEBUG_FPS 是 2026-11-27 补的：
+# 原来 fps 统计那个 if 没被 DEBUG_PRINT 保护，DEBUG_PRINT=False 时照样每
+# FPS_EVERY 帧 print 一次。而 print 在 CanMV 上走 IDE/USB 通道，IDE 没连或
+# 缓冲满时会阻塞 —— fps=16 时就是每 1.9 秒一次的外来卡顿，正好落在
+# STM32 的 APP_FRAME_TIMEOUT_MS=200 附近（见 app_config.h:36「约 16fps，
+# 每 62ms 一行」）。跑车时留着它，等于自己往控制环里插延迟。
 DEBUG_DISPLAY = False
 DEBUG_PRINT = False             # 跑车必须 False
+DEBUG_FPS = False               # 跑车必须 False（每 FPS_EVERY 帧 print 一次）
 PRINT_EVERY = 10
 FPS_EVERY = 30
 SENSOR_ID = 2
@@ -1292,7 +1299,7 @@ def main():
                 # （续跑用 K 不用 L：L 已经被「直角左盲转」占用，日志里分不清）
                 print("st={} T={:.0f} S={:.0f} -> mx={:.1f} mt={:.1f} fwd={:.0f} rows={} cross={}".format(
                     state, trans, spin, mx, mt, fwd, valid, 1 if hit_cross else 0))
-            if frame % FPS_EVERY == 0:
+            if DEBUG_FPS and frame % FPS_EVERY == 0:
                 now = time.ticks_ms()
                 dt_ms = max(1, time.ticks_diff(now, fps_t0))
                 print("fps={:.1f}".format(FPS_EVERY * 1000.0 / dt_ms))
